@@ -1025,12 +1025,24 @@ impl AppRuntime {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 AppEvent::MediaUpdated(mut media) => {
+                    if !self.cfg.modules.media {
+                        continue;
+                    }
+                    if media.is_playing() && media.title.is_empty() && media.artist.is_empty() {
+                        media.title = if media.app_id.is_empty() {
+                            "Playing".to_string()
+                        } else {
+                            media.app_id.clone()
+                        };
+                    }
                     if !self.cfg.material.accent_from_artwork {
                         media.accent_color = None;
                     }
+                    let was_playing = self.state.media.is_playing();
                     let prev_track = (self.state.media.title.clone(), self.state.media.artist.clone());
                     let new_track = (media.title.clone(), media.artist.clone());
                     let changed_track = media.has_media() && prev_track != new_track;
+                    let started_playing = media.is_playing() && !was_playing;
                     self.state.media = media;
                     self.state.revision = self.state.revision.wrapping_add(1);
                     if changed_track {
@@ -1045,7 +1057,6 @@ impl AppRuntime {
                             self.sensors.handle_command(&req);
                         }
                         if self.cfg.behavior.expand_on_media_change
-                            && self.cfg.modules.media
                             && !self.state.dnd_active
                             && self.state.mode == IslandMode::Compact
                             && !self.state.fullscreen_occluded
@@ -1063,6 +1074,8 @@ impl AppRuntime {
                             });
                             continue;
                         }
+                    } else if started_playing {
+                        self.physics.pulse(0.40);
                     }
                     if !self.state.lyrics.lines.is_empty() {
                         let pos_ms = (self.state.media.interpolated_position_secs(monotonic_ms())

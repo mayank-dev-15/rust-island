@@ -416,9 +416,14 @@ fn draw_compact(ctx: &mut ViewContext<'_>) {
         draw_glow_dot(ctx.buf, art_slot.center().x, cy, dot_r, ctx.accent(0.92), u);
     }
 
-    // Center label: running timer, concise clock, or playing song title.
+    // Center label: running timer -> playing media title -> idle clock -> paused media title.
+    let showing_playing_title = !ctx.state.timer.running
+        && ctx.state.media.is_playing()
+        && !ctx.state.media.title.is_empty();
     let mid_text = if ctx.state.timer.running {
         format_mmss(ctx.state.timer.display_secs(ctx.state.now_ms))
+    } else if showing_playing_title {
+        ctx.state.media.title.clone()
     } else if ctx.cfg.behavior.show_clock_when_idle && !ctx.state.compact_clock.is_empty() {
         ctx.state.compact_clock.clone()
     } else if ctx.state.media.has_media() {
@@ -428,9 +433,10 @@ fn draw_compact(ctx: &mut ViewContext<'_>) {
     };
 
     if !mid_text.is_empty() && slots.title.width > 12.0 * u {
+        let font_size = if showing_playing_title { 10.8 * u } else { 12.0 * u };
         let style = TextStyle::new(
-            12.0 * u,
-            if ctx.state.timer.running {
+            font_size,
+            if ctx.state.timer.running || showing_playing_title {
                 TextWeight::SemiBold
             } else {
                 TextWeight::Medium

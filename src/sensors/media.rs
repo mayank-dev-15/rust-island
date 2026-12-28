@@ -29,14 +29,22 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
     WICDecodeMetadataCacheOnLoad,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::Media::Audio::{
+    AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+};
+use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
     VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
 };
 use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsWindowVisible};
-use windows::core::BOOL;
+use windows::core::{BOOL, GUID, HRESULT, Interface, PWSTR};
 
 use crate::model::{AppEvent, ArtworkData, ColorRgba, MediaInfo, PlaybackStatus};
 use crate::sensors::{EventSink, monotonic_ms};
@@ -49,6 +57,7 @@ const DIRTY_TIMELINE: u32 = 1 << 3;
 const MAX_ARTWORK_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ARTWORK_DIM: u32 = 192;
 const TICKS_PER_SEC: f64 = 10_000_000.0;
+const FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug)]
 enum MediaCmd {
@@ -333,11 +342,162 @@ unsafe extern "system" fn enum_player_windows_proc(hwnd: HWND, lparam: LPARAM) -
     BOOL(1)
 }
 
-/// Scans visible desktop windows for VLC / mpv / WMP / MPC / PotPlayer fallback metadata.
+/// Returns `true` if two `MediaInfo` snapshots represent identical visible media state
+/// (prevents redundant UI wakeups on sparse desktop fallback checks).
+pub fn same_media_snapshot(a: &MediaInfo, b: &MediaInfo) -> bool {
+    a.status == b.status
+        && a.title == b.title
+        && a.artist == b.artist
+        && a.album == b.album
+        && a.app_id == b.app_id
+        && (a.duration_secs - b.duration_secs).abs() < 0.5
+        && ((a.position_secs - b.position_secs).abs() < 1.5 || a.status != PlaybackStatus::Playing)
+}
+
+/// Returns `true` if a cleaned app label corresponds to a known audio/video player or browser.
+pub fn is_known_media_app(app_label: &str) -> bool {
+    matches!(
+        app_label,
+        "Spotify"
+            | "mpv"
+            | "VLC"
+            | "Media Player"
+            | "foobar2000"
+            | "MPC-HC"
+            | "MPC-BE"
+            | "PotPlayer"
+            | "AIMP"
+            | "Apple Music"
+            | "Chrome"
+            | "Edge"
+            | "Firefox"
+            | "Brave"
+            | "Opera"
+    )
+}
+
+fn process_stem_from_pid(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 260];
+    let mut size = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+    }
+    if !ok || size == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..size as usize]);
+    let file = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+    Some(clean_app_id(file))
+}
+
+fn activate_session_manager(device: &IMMDevice) -> Option<IAudioSessionManager2> {
+    type ActivateFn = unsafe extern "system" fn(
+        this: *mut std::ffi::c_void,
+        iid: *const GUID,
+        dw_cls_ctx: u32,
+        p_activation_params: *const std::ffi::c_void,
+        pp_interface: *mut *mut std::ffi::c_void,
+    ) -> HRESULT;
+    let raw = device.as_raw();
+    if raw.is_null() {
+        return None;
+    }
+    let mut out: *mut std::ffi::c_void = std::ptr::null_mut();
+    let hr = unsafe {
+        let vtbl = *(raw as *const *const usize);
+        let activate: ActivateFn = std::mem::transmute(*vtbl.add(3));
+        activate(
+            raw,
+            &IAudioSessionManager2::IID,
+            CLSCTX_ALL.0,
+            std::ptr::null(),
+            &mut out,
+        )
+    };
+    if hr.is_err() || out.is_null() {
+        return None;
+    }
+    Some(unsafe { IAudioSessionManager2::from_raw(out) })
+}
+
+/// Queries Core Audio for non-system audio sessions: returns `(active_known_apps, inactive_known_apps)`.
+fn probe_active_audio_apps() -> (Vec<String>, Vec<String>) {
+    let mut active = Vec::new();
+    let mut inactive = Vec::new();
+    let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+        (unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) })
+    else {
+        return (active, inactive);
+    };
+    let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
+        return (active, inactive);
+    };
+    let Some(mgr) = activate_session_manager(&device) else {
+        return (active, inactive);
+    };
+    let Ok(sess_enum) = (unsafe { mgr.GetSessionEnumerator() }) else {
+        return (active, inactive);
+    };
+    let count = unsafe { sess_enum.GetCount() }.unwrap_or(0).max(0);
+    for i in 0..count {
+        let Ok(ctrl) = (unsafe { sess_enum.GetSession(i) }) else {
+            continue;
+        };
+        let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        if unsafe { ctrl2.IsSystemSoundsSession() }.is_ok() {
+            continue;
+        }
+        let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
+        let Some(label) = process_stem_from_pid(pid) else {
+            continue;
+        };
+        let _ = unsafe { ctrl2.GetDisplayName() }.map(|p| {
+            if !p.0.is_null() {
+                unsafe { CoTaskMemFree(Some(p.0.cast())) };
+            }
+        });
+        if !is_known_media_app(&label) {
+            continue;
+        }
+        let is_active = unsafe { ctrl.GetState() }
+            .map(|st| st == AudioSessionStateActive)
+            .unwrap_or(false);
+        if is_active {
+            if !active.contains(&label) {
+                active.push(label);
+            }
+        } else if !inactive.contains(&label) {
+            inactive.push(label);
+        }
+    }
+    (active, inactive)
+}
+
+/// Scans visible desktop windows & Core Audio active sessions as universal fallback
+/// when SMTC has no playing session (covers mpv, VLC, WMP, MPC, PotPlayer, and
+/// browser tabs whose SMTC metadata is disabled or missing).
 fn detect_desktop_player_fallback() -> Option<MediaInfo> {
     if let Some(mpv) = mpv_query_fallback() {
         return Some(mpv);
     }
+
+    let (active_apps, inactive_apps) = probe_active_audio_apps();
+
     let mut found: Option<(String, String)> = None;
     // SAFETY: `found` lives for the entire synchronous `EnumWindows` call.
     unsafe {
@@ -346,19 +506,48 @@ fn detect_desktop_player_fallback() -> Option<MediaInfo> {
             LPARAM(&mut found as *mut _ as isize),
         );
     }
-    let (app, title) = found?;
-    Some(MediaInfo {
-        title,
-        artist: String::new(),
-        album: String::new(),
-        app_id: app,
-        status: PlaybackStatus::Paused,
-        can_play_pause: true,
-        can_next: true,
-        can_prev: true,
-        can_seek: false,
-        ..Default::default()
-    })
+    if let Some((app, title)) = found {
+        let status = if active_apps.iter().any(|a| a == &app) {
+            PlaybackStatus::Playing
+        } else if inactive_apps.iter().any(|a| a == &app) {
+            PlaybackStatus::Paused
+        } else {
+            // Real media file open in player window title with no inactive session found.
+            PlaybackStatus::Playing
+        };
+        return Some(MediaInfo {
+            title,
+            artist: String::new(),
+            album: String::new(),
+            app_id: app,
+            status,
+            timeline_updated_ms: monotonic_ms(),
+            can_play_pause: true,
+            can_next: true,
+            can_prev: true,
+            can_seek: false,
+            ..Default::default()
+        });
+    }
+
+    // Universal Core Audio catch-all: if any known browser/player is actively outputting
+    // sound even without SMTC or a recognized window title suffix, show it as Playing.
+    if let Some(app) = active_apps.into_iter().next() {
+        return Some(MediaInfo {
+            title: format!("Playing in {app}"),
+            artist: String::new(),
+            album: String::new(),
+            app_id: app,
+            status: PlaybackStatus::Playing,
+            timeline_updated_ms: monotonic_ms(),
+            can_play_pause: true,
+            can_next: true,
+            can_prev: true,
+            can_seek: false,
+            ..Default::default()
+        });
+    }
+    None
 }
 
 fn map_playback_status(status: SmtcStatus, has_metadata: bool) -> PlaybackStatus {
@@ -958,13 +1147,16 @@ fn media_worker(shared: SharedHandle, sink: EventSink) {
     let mut last_track_key = String::new();
     let mut artwork_version = 0u64;
     let mut retry_backoff_ms = 2000u64;
+    let mut using_fallback = false;
 
     loop {
-        let (stop, enabled, dirty, cmd) = {
+        let smtc_playing = binding.is_some() && !using_fallback && last_info.is_playing();
+        let (stop, enabled, dirty, cmd, woke_for_fallback) = {
             let mut guard = match shared.0.lock() {
                 Ok(g) => g,
                 Err(_) => break,
             };
+            let mut fallback_tick = false;
             while !guard.stop
                 && guard.queue.is_empty()
                 && (!guard.enabled || guard.dirty.load(Ordering::Acquire) == 0)
@@ -981,6 +1173,24 @@ fn media_worker(shared: SharedHandle, sink: EventSink) {
                     guard = g;
                     guard.dirty.fetch_or(DIRTY_SESSION, Ordering::Release);
                     retry_backoff_ms = (retry_backoff_ms * 2).min(30_000);
+                } else if guard.enabled && !smtc_playing {
+                    // Sparse 2s check ONLY while SMTC has no playing session so non-SMTC players
+                    // (mpv, VLC, WMP, MPC, PotPlayer, audio-only tabs) are detected promptly.
+                    let (g, timeout) = match shared
+                        .1
+                        .wait_timeout(guard, FALLBACK_POLL_INTERVAL)
+                    {
+                        Ok(res) => res,
+                        Err(_) => return,
+                    };
+                    guard = g;
+                    if timeout.timed_out()
+                        && guard.queue.is_empty()
+                        && guard.dirty.load(Ordering::Acquire) == 0
+                    {
+                        fallback_tick = true;
+                        break;
+                    }
                 } else {
                     guard = match shared.1.wait(guard) {
                         Ok(g) => g,
@@ -990,11 +1200,37 @@ fn media_worker(shared: SharedHandle, sink: EventSink) {
             }
             let d = guard.dirty.swap(0, Ordering::AcqRel);
             let c = guard.queue.pop_front();
-            (guard.stop, guard.enabled, d, c)
+            (guard.stop, guard.enabled, d, c, fallback_tick)
         };
 
         if stop || matches!(cmd, Some(MediaCmd::Shutdown)) {
             break;
+        }
+
+        // Sparse desktop/audio fallback check when SMTC has no active playing session.
+        if woke_for_fallback && enabled && dirty == 0 && cmd.is_none() {
+            if let Some(fallback) = detect_desktop_player_fallback() {
+                // Only override an existing paused SMTC session when the fallback is actively Playing.
+                let should_surface = using_fallback || binding.is_none() || fallback.is_playing();
+                if should_surface {
+                    using_fallback = true;
+                    if !same_media_snapshot(&last_info, &fallback) {
+                        last_info = fallback.clone();
+                        sink.emit(AppEvent::MediaUpdated(fallback));
+                    }
+                }
+            } else if using_fallback {
+                using_fallback = false;
+                if binding.is_some() {
+                    // Re-read the underlying SMTC session cleanly once fallback player closes.
+                    signal_dirty(&shared, DIRTY_MEDIA | DIRTY_PLAYBACK | DIRTY_TIMELINE);
+                } else if last_info.has_media() || last_info.status != PlaybackStatus::Closed {
+                    last_info = MediaInfo::default();
+                    last_track_key.clear();
+                    sink.emit(AppEvent::MediaUpdated(MediaInfo::default()));
+                }
+            }
+            continue;
         }
 
         // Dispatch user media command immediately, lazily binding a session if needed.
@@ -1018,7 +1254,9 @@ fn media_worker(shared: SharedHandle, sink: EventSink) {
                     );
                 }
                 MediaCmd::PlayPause => {
-                    if let Some(ref b) = binding {
+                    if !using_fallback
+                        && let Some(ref b) = binding
+                    {
                         dispatch_play_pause(&b.session);
                         signal_dirty(&shared, DIRTY_PLAYBACK | DIRTY_TIMELINE);
                     } else if mpv_ipc_command(r#"{"command":["cycle","pause"]}"#).is_some() {
@@ -1028,7 +1266,8 @@ fn media_worker(shared: SharedHandle, sink: EventSink) {
                     }
                 }
                 MediaCmd::Next => {
-                    if let Some(ref b) = binding
+                    if !using_fallback
+                        && let Some(ref b) = binding
                         && let Ok(op) = b.session.TrySkipNextAsync()
                     {
                         let _ = op.join();
@@ -1040,7 +1279,8 @@ fn media_worker(shared: SharedHandle, sink: EventSink) {
                     }
                 }
                 MediaCmd::Prev => {
-                    if let Some(ref b) = binding
+                    if !using_fallback
+                        && let Some(ref b) = binding
                         && let Ok(op) = b.session.TrySkipPreviousAsync()
                     {
                         let _ = op.join();
@@ -1052,7 +1292,9 @@ fn media_worker(shared: SharedHandle, sink: EventSink) {
                     }
                 }
                 MediaCmd::Seek(secs) => {
-                    if let Some(ref b) = binding {
+                    if !using_fallback
+                        && let Some(ref b) = binding
+                    {
                         let start_ticks = b
                             .session
                             .GetTimelineProperties()
@@ -1122,19 +1364,24 @@ fn media_worker(shared: SharedHandle, sink: EventSink) {
             match pick_best_session(&mgr_b.manager) {
                 Ok(Some(sess)) => {
                     let next_app = sess.SourceAppUserModelId().ok().map(|s| s.to_string_lossy());
-                    if next_app != prev_app {
+                    if next_app != prev_app || using_fallback {
                         // Reset cached metadata when switching players to avoid stale art/title.
                         last_info = MediaInfo::default();
                         last_track_key.clear();
                     }
+                    using_fallback = false;
                     binding = Some(SessionBinding::attach(sess, &shared));
                     combined_dirty |= DIRTY_MEDIA | DIRTY_PLAYBACK | DIRTY_TIMELINE;
                 }
                 Ok(None) => {
                     if let Some(fallback) = detect_desktop_player_fallback() {
-                        last_info = fallback.clone();
-                        sink.emit(AppEvent::MediaUpdated(fallback));
+                        using_fallback = true;
+                        if !same_media_snapshot(&last_info, &fallback) {
+                            last_info = fallback.clone();
+                            sink.emit(AppEvent::MediaUpdated(fallback));
+                        }
                     } else if last_info.has_media() || last_info.status != PlaybackStatus::Closed {
+                        using_fallback = false;
                         last_info = MediaInfo::default();
                         last_track_key.clear();
                         sink.emit(AppEvent::MediaUpdated(MediaInfo::default()));
@@ -1170,6 +1417,20 @@ fn media_worker(shared: SharedHandle, sink: EventSink) {
             &mut artwork_version,
             &mut last_track_key,
         ) {
+            // If the bound SMTC session is idle/closed/paused with empty metadata while another
+            // desktop player or browser audio session is actively playing, surface that instead!
+            if !next_info.is_playing()
+                && let Some(fallback) = detect_desktop_player_fallback()
+                && fallback.is_playing()
+            {
+                using_fallback = true;
+                if !same_media_snapshot(&last_info, &fallback) {
+                    last_info = fallback.clone();
+                    sink.emit(AppEvent::MediaUpdated(fallback));
+                }
+                continue;
+            }
+            using_fallback = false;
             last_info = next_info.clone();
             sink.emit(AppEvent::MediaUpdated(next_info));
         }
@@ -1230,6 +1491,31 @@ mod tests {
         assert_eq!(clean_app_id("PotPlayerMini64.exe"), "PotPlayer");
         assert_eq!(clean_app_id("C:\\Apps\\CustomPlayer.exe"), "CustomPlayer");
         assert_eq!(clean_app_id(""), "");
+    }
+
+    #[test]
+    fn same_media_snapshot_dedupes_fallback_state() {
+        let a = MediaInfo {
+            title: "Playing in Chrome".into(),
+            app_id: "Chrome".into(),
+            status: PlaybackStatus::Playing,
+            position_secs: 10.0,
+            duration_secs: 120.0,
+            ..Default::default()
+        };
+        let b = MediaInfo {
+            position_secs: 10.8,
+            ..a.clone()
+        };
+        let c = MediaInfo {
+            status: PlaybackStatus::Paused,
+            ..a.clone()
+        };
+        assert!(same_media_snapshot(&a, &b));
+        assert!(!same_media_snapshot(&a, &c));
+        assert!(is_known_media_app("VLC"));
+        assert!(is_known_media_app("mpv"));
+        assert!(!is_known_media_app("CustomPlayer"));
     }
 
     #[test]
