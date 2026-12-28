@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{ColorRgba, LauncherItem};
+use crate::model::{ClipboardEntry, ColorRgba, LauncherItem};
 
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
@@ -1165,6 +1165,84 @@ pub fn shelf_path() -> PathBuf {
     app_data_dir().join("shelf.toml")
 }
 
+/// Persisted restart-proof clipboard history: `%APPDATA%\rust-island\clipboard_history.toml`.
+pub fn clipboard_history_path() -> PathBuf {
+    app_data_dir().join("clipboard_history.toml")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+struct ClipboardHistoryFile {
+    #[serde(default)]
+    items: Vec<ClipboardHistoryItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ClipboardHistoryItem {
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    preview: String,
+    full_text: String,
+    #[serde(default)]
+    copied_ms: u64,
+    #[serde(default)]
+    pinned: bool,
+}
+
+/// Loads persisted clipboard history from TOML. Never panics; returns empty vec on missing/corrupt files.
+pub fn load_clipboard_history(path: &Path) -> Vec<ClipboardEntry> {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(file) = toml::from_str::<ClipboardHistoryFile>(&raw) else {
+        return Vec::new();
+    };
+    file.items
+        .into_iter()
+        .filter(|e| !e.full_text.is_empty())
+        .map(|e| ClipboardEntry {
+            id: e.id,
+            preview: e.preview,
+            full_text: e.full_text,
+            copied_ms: e.copied_ms,
+            pinned: e.pinned,
+        })
+        .collect()
+}
+
+/// Atomically persists clipboard history to TOML via temp-file write + rename.
+pub fn save_clipboard_history(path: &Path, items: &[ClipboardEntry]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let file = ClipboardHistoryFile {
+        items: items
+            .iter()
+            .filter(|e| !e.full_text.is_empty())
+            .map(|e| ClipboardHistoryItem {
+                id: e.id,
+                preview: e.preview.clone(),
+                full_text: e.full_text.clone(),
+                copied_ms: e.copied_ms,
+                pinned: e.pinned,
+            })
+            .collect(),
+    };
+    let body = toml::to_string_pretty(&file)
+        .map_err(|e| format!("failed to serialize clipboard history: {e}"))?;
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, body).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    fs::rename(&tmp, path)
+        .map_err(|e| format!("failed to commit {}: {e}", path.display()))?;
+    Ok(())
+}
+
 /// Directory for user-exported/imported skin TOML files: `%APPDATA%\rust-island\skins`.
 pub fn skins_dir() -> PathBuf {
     if let Some(base) = dirs::config_dir() {
@@ -1329,6 +1407,43 @@ clock_24h = false
         assert_eq!(target.material.border_style, BorderStyle::Hairline);
         assert_eq!(target.layout.compact_style, CompactStyle::Clock);
         assert!((target.material.idle_opacity - 0.65).abs() < 1e-5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clipboard_history_atomic_roundtrip_and_corrupt_fallback() {
+        let dir = std::env::temp_dir().join("rust_island_clipboard_test");
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("clipboard_history.toml");
+
+        assert!(load_clipboard_history(&path).is_empty());
+
+        let entries = vec![
+            ClipboardEntry {
+                id: 7,
+                preview: "hello world".to_string(),
+                full_text: "hello\nworld".to_string(),
+                copied_ms: 12345,
+                pinned: true,
+            },
+            ClipboardEntry {
+                id: 8,
+                preview: "rust-island".to_string(),
+                full_text: "rust-island".to_string(),
+                copied_ms: 67890,
+                pinned: false,
+            },
+        ];
+        save_clipboard_history(&path, &entries).expect("save clipboard history");
+        let loaded = load_clipboard_history(&path);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, 7);
+        assert_eq!(loaded[0].full_text, "hello\nworld");
+        assert!(loaded[0].pinned);
+        assert_eq!(loaded[1].preview, "rust-island");
+
+        fs::write(&path, "not valid [[[ toml").expect("write corrupt");
+        assert!(load_clipboard_history(&path).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

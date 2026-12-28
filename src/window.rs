@@ -1132,6 +1132,10 @@ impl AppRuntime {
                         self.state
                             .clipboard
                             .truncate(self.cfg.modules.clipboard_max_items.max(1));
+                        let _ = config::save_clipboard_history(
+                            &config::clipboard_history_path(),
+                            &self.state.clipboard,
+                        );
                         self.state.revision = self.state.revision.wrapping_add(1);
                         dirty = true;
                     }
@@ -1490,6 +1494,10 @@ impl AppRuntime {
             }
             ControlId::ClipboardClear => {
                 self.state.clipboard.clear();
+                let _ = config::save_clipboard_history(
+                    &config::clipboard_history_path(),
+                    &self.state.clipboard,
+                );
                 self.render_now();
             }
             ControlId::LauncherRun(idx) => {
@@ -2266,6 +2274,10 @@ impl AppRuntime {
         if self.notes_dirty_save {
             self.flush_notes_save();
         }
+        let _ = config::save_clipboard_history(
+            &config::clipboard_history_path(),
+            &self.state.clipboard,
+        );
         unsafe {
             let _ = RemoveClipboardFormatListener(self.hwnd);
             for id in [
@@ -2666,11 +2678,21 @@ pub fn run() -> Result<(), String> {
         IslandMode::Compact
     };
     let (clock_txt, _) = format_local_clock(cfg.behavior.clock_24h, cfg.behavior.show_seconds);
+    let mut initial_clipboard = config::load_clipboard_history(&config::clipboard_history_path());
+    initial_clipboard.truncate(cfg.modules.clipboard_max_items.max(1));
+    let initial_next_clip_id = initial_clipboard
+        .iter()
+        .map(|e| e.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1)
+        .max(1);
     let mut state = IslandState {
         mode: start_mode,
         prev_mode: start_mode,
         active_monitor,
         launcher: cfg.runtime_launcher_items(),
+        clipboard: initial_clipboard,
         shelf_items: load_shelf_items(),
         scratchpad_text: load_scratchpad_text(),
         now_ms: monotonic_ms(),
@@ -2748,7 +2770,7 @@ pub fn run() -> Result<(), String> {
         drag_exceeded: false,
         dragging_slider: None,
         next_notif_id: 1,
-        next_clip_id: 1,
+        next_clip_id: initial_next_clip_id,
         last_expanded_mode: IslandMode::ExpandedMedia,
         lyrics_enabled: true,
         last_bt_connected: Vec::new(),
