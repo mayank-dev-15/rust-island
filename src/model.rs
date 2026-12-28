@@ -300,6 +300,8 @@ pub enum IslandMode {
     Timer,
     Clipboard,
     Launcher,
+    Shelf,
+    Notes,
 }
 
 impl IslandMode {
@@ -318,6 +320,8 @@ impl IslandMode {
             Self::Timer => "Timer",
             Self::Clipboard => "Clips",
             Self::Launcher => "Launch",
+            Self::Shelf => "Shelf",
+            Self::Notes => "Notes",
         }
     }
 }
@@ -526,6 +530,123 @@ pub struct LauncherItem {
     pub icon_key: String,
 }
 
+/// Live microphone & camera activity state derived from Windows CapabilityAccessManager registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct PrivacyState {
+    pub mic_active: bool,
+    pub camera_active: bool,
+}
+
+/// Bluetooth peripheral battery/connection snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BluetoothDeviceInfo {
+    pub name: String,
+    pub battery_percent: Option<u8>,
+    pub connected: bool,
+}
+
+/// Audio render endpoint exposed by the output device switcher.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Per-application audio session row exposed in the volume mixer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppAudioSession {
+    pub id: String,
+    pub name: String,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+/// Drag-and-drop shelf item referencing a file or directory on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShelfItem {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+}
+
+/// Single timestamped line parsed from LRC synced lyrics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LyricLine {
+    pub time_ms: u64,
+    pub text: String,
+}
+
+/// Synced lyrics state fetched on demand from LRCLIB.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LyricsState {
+    pub track_key: String,
+    pub lines: Vec<LyricLine>,
+    pub active_index: Option<usize>,
+    pub loading: bool,
+}
+
+impl LyricsState {
+    /// Returns the index of the active lyric line for playback position `pos_ms`.
+    pub fn active_line_at(&self, pos_ms: u64) -> Option<usize> {
+        if self.lines.is_empty() {
+            return None;
+        }
+        let mut idx = None;
+        for (i, line) in self.lines.iter().enumerate() {
+            if line.time_ms <= pos_ms {
+                idx = Some(i);
+            } else {
+                break;
+            }
+        }
+        idx
+    }
+}
+
+/// Active focus phase in a Pomodoro cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PomodoroPhase {
+    #[default]
+    Work,
+    ShortBreak,
+    LongBreak,
+}
+
+impl PomodoroPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Work => "Focus",
+            Self::ShortBreak => "Short Break",
+            Self::LongBreak => "Long Break",
+        }
+    }
+}
+
+/// Pomodoro focus cycle state layered alongside `TimerState`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PomodoroState {
+    pub enabled: bool,
+    pub phase: PomodoroPhase,
+    pub completed_sessions: u32,
+    pub work_mins: u32,
+    pub short_break_mins: u32,
+    pub long_break_mins: u32,
+}
+
+impl Default for PomodoroState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            phase: PomodoroPhase::Work,
+            completed_sessions: 0,
+            work_mins: 25,
+            short_break_mins: 5,
+            long_break_mins: 15,
+        }
+    }
+}
+
 /// Physical-pixel display metadata for multi-monitor & DPI-aware placement.
 #[derive(Clone, Debug)]
 pub struct MonitorInfo {
@@ -578,6 +699,16 @@ pub struct IslandState {
     pub notification: Option<NotificationItem>,
     pub clipboard: Vec<ClipboardEntry>,
     pub launcher: Vec<LauncherItem>,
+    pub privacy: PrivacyState,
+    pub bluetooth_devices: Vec<BluetoothDeviceInfo>,
+    pub audio_devices: Vec<AudioDeviceInfo>,
+    pub app_sessions: Vec<AppAudioSession>,
+    pub shelf_items: Vec<ShelfItem>,
+    pub lyrics: LyricsState,
+    pub scratchpad_text: String,
+    pub pomodoro: PomodoroState,
+    pub dnd_active: bool,
+    pub last_picked_color: Option<String>,
     pub active_monitor: MonitorInfo,
     pub now_ms: u64,
     pub revision: u64,
@@ -605,6 +736,16 @@ impl Default for IslandState {
             notification: None,
             clipboard: Vec::new(),
             launcher: Vec::new(),
+            privacy: PrivacyState::default(),
+            bluetooth_devices: Vec::new(),
+            audio_devices: Vec::new(),
+            app_sessions: Vec::new(),
+            shelf_items: Vec::new(),
+            lyrics: LyricsState::default(),
+            scratchpad_text: String::new(),
+            pomodoro: PomodoroState::default(),
+            dnd_active: false,
+            last_picked_color: None,
             active_monitor: MonitorInfo::default(),
             now_ms: 0,
             revision: 1,
@@ -636,6 +777,24 @@ pub enum ControlId {
     OpenSettings,
     PinToggle,
     NotificationDismiss,
+    AudioDeviceSelect(usize),
+    AppVolumeSlider(usize),
+    AppMuteToggle(usize),
+    ShelfOpen(usize),
+    ShelfReveal(usize),
+    ShelfRemove(usize),
+    ShelfClear,
+    UtilLock,
+    UtilSleep,
+    UtilDnd,
+    UtilColorPicker,
+    UtilOcr,
+    LyricsToggle,
+    PomodoroToggle,
+    PomodoroSkip,
+    ScratchpadInput,
+    ScratchpadCopy,
+    ScratchpadClear,
 }
 
 /// Screen/window-local hit region emitted by `layout::compute_layout`.
@@ -664,6 +823,16 @@ pub enum AppEvent {
     Quit,
     DisplayChanged,
     Wakeup,
+    PrivacyUpdated(PrivacyState),
+    BluetoothUpdated(Vec<BluetoothDeviceInfo>),
+    AudioDevicesUpdated(Vec<AudioDeviceInfo>),
+    AppSessionsUpdated(Vec<AppAudioSession>),
+    LyricsUpdated(LyricsState),
+    ShelfUpdated(Vec<ShelfItem>),
+    OcrResult(String),
+    PickedColor(String),
+    ScratchpadUpdated(String),
+    DndChanged(bool),
 }
 
 /// Commands dispatched from UI hit-tests, tray actions, or settings back to subsystems.
@@ -688,4 +857,22 @@ pub enum UserCommand {
     SaveConfig(Box<Config>),
     SetAutoStart(bool),
     Quit,
+    SetAudioDevice(String),
+    SetAppVolume { id: String, volume: f32 },
+    ToggleAppMute(String),
+    OpenShelfItem(String),
+    RevealShelfItem(String),
+    SystemLock,
+    SystemSleep,
+    ToggleDnd,
+    StartColorPicker,
+    StartRegionOcr,
+    SaveScratchpad(String),
+    FetchLyrics {
+        title: String,
+        artist: String,
+        album: String,
+        duration_secs: f64,
+    },
+    RefreshAudioSessions,
 }

@@ -3,6 +3,7 @@
 //! All math is pure Rust, NaN-safe, and allocation-free. Coordinates are in physical
 //! pixels with pixel centers at `(x + 0.5, y + 0.5)`.
 
+use crate::config::CornerStyle;
 use crate::model::RectF;
 
 /// Smooth Hermite interpolation clamped to `[0.0, 1.0]`.
@@ -104,15 +105,38 @@ pub struct PillSdf {
     pub notch: bool,
     pub fillet_r: f32,
     pub squircle_n: f32,
+    pub use_squircle: bool,
+}
+
+/// Computes the effective corner radius (physical px) for a given `CornerStyle`.
+#[inline]
+pub fn effective_corner_radius(base_r: f32, rect: RectF, style: CornerStyle, dpi_scale: f32) -> f32 {
+    let max_r = (rect.width.min(rect.height) * 0.5).max(0.0);
+    match style {
+        CornerStyle::Squircle | CornerStyle::Rounded => base_r.clamp(0.0, max_r),
+        CornerStyle::Sharp => base_r.min(6.0 * dpi_scale.max(0.5)).clamp(0.0, max_r),
+        CornerStyle::Capsule => max_r,
+    }
 }
 
 impl PillSdf {
+    #[allow(dead_code)]
     pub fn new(rect: RectF, radius: f32, notch: bool, dpi_scale: f32) -> Self {
+        Self::new_styled(rect, radius, notch, dpi_scale, CornerStyle::Squircle)
+    }
+
+    pub fn new_styled(
+        rect: RectF,
+        radius: f32,
+        notch: bool,
+        dpi_scale: f32,
+        corner_style: CornerStyle,
+    ) -> Self {
         let hx = (rect.width * 0.5).max(0.5);
         let hy = (rect.height * 0.5).max(0.5);
         let cx = rect.x + hx;
         let cy = rect.y + hy;
-        let r = radius.clamp(0.0, hx.min(hy));
+        let r = effective_corner_radius(radius, rect, corner_style, dpi_scale);
         let fillet_r = if notch {
             (10.0 * dpi_scale).clamp(4.0, (rect.height * 0.42).max(4.0))
         } else {
@@ -121,6 +145,7 @@ impl PillSdf {
         // Smooth squircle curvature that tapers cleanly toward pure capsule on very small pills.
         let aspect = (rect.height / rect.width.max(1.0)).clamp(0.0, 1.0);
         let squircle_n = if aspect > 0.34 { 3.0 } else { 2.55 };
+        let use_squircle = matches!(corner_style, CornerStyle::Squircle);
         Self {
             rect,
             cx,
@@ -131,6 +156,7 @@ impl PillSdf {
             notch,
             fillet_r,
             squircle_n,
+            use_squircle,
         }
     }
 
@@ -154,21 +180,29 @@ impl PillSdf {
     #[inline]
     pub fn eval(&self, x: f32, y: f32) -> f32 {
         if !self.notch {
-            return sd_squircle_rect(x - self.cx, y - self.cy, self.hx, self.hy, self.radius, self.squircle_n);
+            return if self.use_squircle {
+                sd_squircle_rect(x - self.cx, y - self.cy, self.hx, self.hy, self.radius, self.squircle_n)
+            } else {
+                sd_round_rect(x - self.cx, y - self.cy, self.hx, self.hy, self.radius)
+            };
         }
 
         // Notch body: extend top edge far above y=0 so top corners stay flat & open into screen bezel.
         let top_ext = 64.0;
         let body_cy = (self.rect.y - top_ext + self.rect.bottom()) * 0.5;
         let body_hy = self.hy + top_ext * 0.5;
-        let body_d = sd_squircle_rect(
-            x - self.cx,
-            y - body_cy,
-            self.hx,
-            body_hy,
-            self.radius,
-            self.squircle_n,
-        );
+        let body_d = if self.use_squircle {
+            sd_squircle_rect(
+                x - self.cx,
+                y - body_cy,
+                self.hx,
+                body_hy,
+                self.radius,
+                self.squircle_n,
+            )
+        } else {
+            sd_round_rect(x - self.cx, y - body_cy, self.hx, body_hy, self.radius)
+        };
 
         let fr = self.fillet_r;
         if fr <= 0.5 {

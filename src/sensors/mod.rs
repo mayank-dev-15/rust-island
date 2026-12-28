@@ -1,24 +1,33 @@
 //! Native Windows event-driven sensor hub (owned by `sensors`).
 //!
 //! Subsystems:
-//! - `media.rs`: WinRT SMTC (`GlobalSystemMediaTransportControlsSessionManager`)
-//! - `audio.rs`: Core Audio `IAudioEndpointVolumeCallback` + `IMMNotificationClient`
+//! - `media.rs`: WinRT SMTC (`GlobalSystemMediaTransportControlsSessionManager`) + mpv/VLC/WMP/media-key fallback
+//! - `audio.rs`: Core Audio volume/mute callbacks, output device switcher, per-app volume mixer
 //! - `power.rs`: `GetSystemPowerStatus` + `WM_POWERBROADCAST`
 //! - `telemetry.rs`: Adaptive CPU/RAM/network sampler (parked on `Condvar` when idle)
 //! - `fullscreen.rs`: Event-driven `SetWinEventHook` + `SHQueryUserNotificationState`
-//! - `clipboard.rs`: `WM_CLIPBOARDUPDATE` listener + safe bounded text read/write
+//! - `clipboard.rs`: `WM_CLIPBOARDUPDATE` listener + safe bounded text read/write with retry
 //! - `brightness.rs`: Optional DDC/CI monitor brightness read/set helper
+//! - `privacy.rs`: Mic & camera ConsentStore privacy dots monitor
+//! - `bluetooth.rs`: Paired/connected Bluetooth audio device monitor
+//! - `lyrics.rs`: Zero-crate WinHTTP LRCLIB synced lyrics fetcher & LRC parser
+//! - `utils.rs`: Lock/Sleep/DND/Shelf open+reveal/Scratchpad save/Color Picker/Native OCR
 
 mod audio;
+mod bluetooth;
 mod brightness;
 mod clipboard;
 mod fullscreen;
+mod lyrics;
 mod media;
 mod power;
+mod privacy;
 mod telemetry;
+mod utils;
 
 use std::sync::Arc;
 
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -104,15 +113,20 @@ fn launch_shell_command(cmd: &str) -> bool {
     (res.0 as isize) > 32
 }
 
-/// Coordinates all always-on Windows sensors and media/audio command dispatch.
+/// Coordinates all always-on Windows sensors and media/audio/utility command dispatch.
 pub struct SensorHub {
-    _sink: EventSink,
+    sink: EventSink,
     media: Option<media::MediaMonitor>,
     audio: Option<audio::AudioMonitor>,
     power: power::PowerMonitor,
     telemetry: telemetry::TelemetryMonitor,
     fullscreen: fullscreen::FullscreenMonitor,
     clipboard: clipboard::ClipboardMonitor,
+    privacy: privacy::PrivacyMonitor,
+    bluetooth: bluetooth::BluetoothMonitor,
+    lyrics: lyrics::LyricsMonitor,
+    owner_hwnd: Option<HWND>,
+    dnd_active: bool,
     telemetry_active: bool,
     stopped: bool,
 }
@@ -131,15 +145,24 @@ impl SensorHub {
         let fullscreen =
             fullscreen::FullscreenMonitor::start(cfg.behavior.fullscreen_auto_hide, sink.clone());
         let clipboard = clipboard::ClipboardMonitor::new(cfg.modules.clipboard, sink.clone());
+        let privacy = privacy::PrivacyMonitor::start(cfg.modules.privacy_dots, sink.clone());
+        let bluetooth =
+            bluetooth::BluetoothMonitor::start(cfg.modules.bluetooth_battery, sink.clone());
+        let lyrics = lyrics::LyricsMonitor::start(cfg.modules.lyrics, sink.clone());
 
         Self {
-            _sink: sink,
+            sink,
             media,
             audio,
             power,
             telemetry,
             fullscreen,
             clipboard,
+            privacy,
+            bluetooth,
+            lyrics,
+            owner_hwnd: None,
+            dnd_active: false,
             telemetry_active: false,
             stopped: false,
         }
@@ -159,6 +182,9 @@ impl SensorHub {
         self.fullscreen
             .set_enabled(cfg.behavior.fullscreen_auto_hide);
         self.clipboard.set_enabled(cfg.modules.clipboard);
+        self.privacy.set_enabled(cfg.modules.privacy_dots);
+        self.bluetooth.set_enabled(cfg.modules.bluetooth_battery);
+        self.lyrics.set_enabled(cfg.modules.lyrics);
     }
 
     /// Pauses or resumes CPU/RAM/network telemetry sampling dynamically.
@@ -202,7 +228,8 @@ impl SensorHub {
         brightness::set_brightness_percent(percent).is_ok()
     }
 
-    /// Executes sensor-owned commands (media playback, volume/mute, clipboard copy, launcher).
+    /// Executes sensor-owned commands (media playback, audio switcher/mixer, clipboard,
+    /// lyrics, quick utilities, shelf open/reveal, scratchpad save, color picker, OCR, launcher).
     /// Returns `true` if handled.
     pub fn handle_command(&mut self, cmd: &UserCommand) -> bool {
         match cmd {
@@ -242,6 +269,76 @@ impl SensorHub {
                 }
                 true
             }
+            UserCommand::SetAudioDevice(id) => {
+                if let Some(ref a) = self.audio {
+                    a.set_default_device(id.clone());
+                }
+                true
+            }
+            UserCommand::RefreshAudioSessions => {
+                if let Some(ref a) = self.audio {
+                    a.refresh_sessions();
+                }
+                true
+            }
+            UserCommand::SetAppVolume { id, volume } => {
+                if let Some(ref a) = self.audio {
+                    a.set_app_volume(id.clone(), *volume);
+                }
+                true
+            }
+            UserCommand::ToggleAppMute(id) => {
+                if let Some(ref a) = self.audio {
+                    a.toggle_app_mute(id.clone());
+                }
+                true
+            }
+            UserCommand::FetchLyrics {
+                title,
+                artist,
+                album,
+                duration_secs,
+            } => {
+                self.lyrics
+                    .request(title.clone(), artist.clone(), album.clone(), *duration_secs);
+                true
+            }
+            UserCommand::OpenShelfItem(path) => {
+                let _ = utils::open_shelf_item(path);
+                true
+            }
+            UserCommand::RevealShelfItem(path) => {
+                let _ = utils::reveal_shelf_item(path);
+                true
+            }
+            UserCommand::SystemLock => {
+                let _ = utils::lock_workstation();
+                true
+            }
+            UserCommand::SystemSleep => {
+                let _ = utils::sleep_system();
+                true
+            }
+            UserCommand::ToggleDnd => {
+                self.dnd_active = !self.dnd_active;
+                self.sink.emit(AppEvent::DndChanged(self.dnd_active));
+                true
+            }
+            UserCommand::StartColorPicker => {
+                if let Some(hex) = utils::pick_cursor_color_hex() {
+                    let _ = self.clipboard.copy_text(&hex);
+                    self.sink.emit(AppEvent::PickedColor(hex));
+                }
+                true
+            }
+            UserCommand::StartRegionOcr => {
+                utils::start_screen_ocr(self.sink.clone(), self.owner_hwnd);
+                true
+            }
+            UserCommand::SaveScratchpad(text) => {
+                let _ = utils::save_scratchpad_text(text);
+                true
+            }
             UserCommand::CopyToClipboard(text) => {
                 let _ = self.clipboard.copy_text(text);
                 true
@@ -264,9 +361,10 @@ impl SensorHub {
         self.clipboard.on_clipboard_update();
     }
 
-    /// Optional owner HWND for clipboard open/write reliability.
+    /// Optional owner HWND for clipboard open/write and OCR writeback reliability.
     #[allow(dead_code)]
     pub fn set_clipboard_owner_hwnd(&mut self, hwnd_raw: isize) {
+        self.owner_hwnd = (hwnd_raw != 0).then_some(HWND(hwnd_raw as *mut std::ffi::c_void));
         self.clipboard.set_owner_hwnd(hwnd_raw);
     }
 
@@ -285,6 +383,9 @@ impl SensorHub {
 
         self.telemetry.shutdown();
         self.fullscreen.shutdown();
+        self.privacy.shutdown();
+        self.bluetooth.shutdown();
+        self.lyrics.shutdown();
         if let Some(ref mut a) = self.audio {
             a.shutdown();
         }

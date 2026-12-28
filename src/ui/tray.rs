@@ -18,7 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use crate::config::{self, Config, FpsCap, GlassPreset, MonitorTarget, PillStyle};
+use crate::config::{self, CompactStyle, Config, FpsCap, GlassPreset, MonitorTarget, PillStyle};
 use crate::model::{AppEvent, ColorRgba, IslandMode, MonitorInfo};
 use crate::sensors::EventSink;
 use crate::ui::helpers::{create_tray_icon, enable_dark_menus, hwnd_from_raw, parse_hex_color, to_wide};
@@ -39,11 +39,14 @@ pub const IDM_OPEN_CONFIG: u32 = 1004;
 pub const IDM_RESET_DEFAULTS: u32 = 1005;
 pub const IDM_TOGGLE_AUTOSTART: u32 = 1006;
 pub const IDM_EXIT: u32 = 1007;
+pub const IDM_OPEN_SKINS: u32 = 1008;
 
-pub const IDM_PRESET_BASE: u32 = 1100; // 1100..1104
+pub const IDM_PRESET_BASE: u32 = 1100; // 1100..1119 (20 curated skins)
 
 pub const IDM_STYLE_FLOATING: u32 = 1200;
 pub const IDM_STYLE_NOTCH: u32 = 1201;
+
+pub const IDM_COMPACT_BASE: u32 = 1220; // 1220..1224 (CompactStyle::ALL)
 
 pub const IDM_FPS_ECO: u32 = 1300;
 pub const IDM_FPS_BALANCED: u32 = 1301;
@@ -58,6 +61,16 @@ pub const IDM_MOD_NOTIFICATIONS: u32 = 1404;
 pub const IDM_MOD_TIMER: u32 = 1405;
 pub const IDM_MOD_CLIPBOARD: u32 = 1406;
 pub const IDM_MOD_LAUNCHER: u32 = 1407;
+pub const IDM_MOD_PRIVACY_DOTS: u32 = 1408;
+pub const IDM_MOD_BT_BATTERY: u32 = 1409;
+pub const IDM_MOD_AUDIO_SWITCHER: u32 = 1410;
+pub const IDM_MOD_APP_MIXER: u32 = 1411;
+pub const IDM_MOD_FILE_SHELF: u32 = 1412;
+pub const IDM_MOD_QUICK_UTILS: u32 = 1413;
+pub const IDM_MOD_LYRICS: u32 = 1414;
+pub const IDM_MOD_POMODORO: u32 = 1415;
+pub const IDM_MOD_SCRATCHPAD: u32 = 1416;
+pub const IDM_MOD_OCR: u32 = 1417;
 pub const IDM_OPT_CLICK_THROUGH: u32 = 1420;
 pub const IDM_OPT_FULLSCREEN_HIDE: u32 = 1421;
 pub const IDM_OPT_ALWAYS_ON_TOP: u32 = 1422;
@@ -73,6 +86,7 @@ pub enum TrayAction {
     ToggleVisible,
     SetPreset(GlassPreset),
     SetStyle(PillStyle),
+    SetCompactStyle(CompactStyle),
     SetFps(FpsCap),
     ToggleMedia,
     ToggleAudio,
@@ -82,6 +96,16 @@ pub enum TrayAction {
     ToggleTimer,
     ToggleClipboard,
     ToggleLauncher,
+    TogglePrivacyDots,
+    ToggleBluetoothBattery,
+    ToggleAudioSwitcher,
+    ToggleAppMixer,
+    ToggleFileShelf,
+    ToggleQuickUtils,
+    ToggleLyrics,
+    TogglePomodoro,
+    ToggleScratchpad,
+    ToggleOcr,
     ToggleClickThrough,
     ToggleFullscreenHide,
     ToggleAlwaysOnTop,
@@ -89,6 +113,7 @@ pub enum TrayAction {
     ToggleAutostart,
     OpenSettings,
     OpenConfigFile,
+    OpenSkinsFolder,
     ResetDefaults,
     Exit,
 }
@@ -99,6 +124,14 @@ pub fn preset_to_menu_id(preset: GlassPreset) -> u32 {
         .position(|&p| p == preset)
         .unwrap_or(0);
     IDM_PRESET_BASE + idx as u32
+}
+
+pub fn compact_style_to_menu_id(style: CompactStyle) -> u32 {
+    let idx = CompactStyle::ALL
+        .iter()
+        .position(|&s| s == style)
+        .unwrap_or(0);
+    IDM_COMPACT_BASE + idx as u32
 }
 
 pub fn fps_to_menu_id(fps: FpsCap) -> u32 {
@@ -116,6 +149,7 @@ pub fn menu_id_to_action(id: u32) -> Option<TrayAction> {
         IDM_TOGGLE_VISIBLE => Some(TrayAction::ToggleVisible),
         IDM_OPEN_SETTINGS => Some(TrayAction::OpenSettings),
         IDM_OPEN_CONFIG => Some(TrayAction::OpenConfigFile),
+        IDM_OPEN_SKINS => Some(TrayAction::OpenSkinsFolder),
         IDM_RESET_DEFAULTS => Some(TrayAction::ResetDefaults),
         IDM_TOGGLE_AUTOSTART => Some(TrayAction::ToggleAutostart),
         IDM_EXIT => Some(TrayAction::Exit),
@@ -136,6 +170,16 @@ pub fn menu_id_to_action(id: u32) -> Option<TrayAction> {
         IDM_MOD_TIMER => Some(TrayAction::ToggleTimer),
         IDM_MOD_CLIPBOARD => Some(TrayAction::ToggleClipboard),
         IDM_MOD_LAUNCHER => Some(TrayAction::ToggleLauncher),
+        IDM_MOD_PRIVACY_DOTS => Some(TrayAction::TogglePrivacyDots),
+        IDM_MOD_BT_BATTERY => Some(TrayAction::ToggleBluetoothBattery),
+        IDM_MOD_AUDIO_SWITCHER => Some(TrayAction::ToggleAudioSwitcher),
+        IDM_MOD_APP_MIXER => Some(TrayAction::ToggleAppMixer),
+        IDM_MOD_FILE_SHELF => Some(TrayAction::ToggleFileShelf),
+        IDM_MOD_QUICK_UTILS => Some(TrayAction::ToggleQuickUtils),
+        IDM_MOD_LYRICS => Some(TrayAction::ToggleLyrics),
+        IDM_MOD_POMODORO => Some(TrayAction::TogglePomodoro),
+        IDM_MOD_SCRATCHPAD => Some(TrayAction::ToggleScratchpad),
+        IDM_MOD_OCR => Some(TrayAction::ToggleOcr),
         IDM_OPT_CLICK_THROUGH => Some(TrayAction::ToggleClickThrough),
         IDM_OPT_FULLSCREEN_HIDE => Some(TrayAction::ToggleFullscreenHide),
         IDM_OPT_ALWAYS_ON_TOP => Some(TrayAction::ToggleAlwaysOnTop),
@@ -147,6 +191,14 @@ pub fn menu_id_to_action(id: u32) -> Option<TrayAction> {
             if (IDM_PRESET_BASE..IDM_PRESET_BASE + GlassPreset::ALL.len() as u32).contains(&other) {
                 let idx = (other - IDM_PRESET_BASE) as usize;
                 return GlassPreset::ALL.get(idx).copied().map(TrayAction::SetPreset);
+            }
+            if (IDM_COMPACT_BASE..IDM_COMPACT_BASE + CompactStyle::ALL.len() as u32).contains(&other)
+            {
+                let idx = (other - IDM_COMPACT_BASE) as usize;
+                return CompactStyle::ALL
+                    .get(idx)
+                    .copied()
+                    .map(TrayAction::SetCompactStyle);
             }
             if (IDM_MON_INDEX_BASE..IDM_MON_INDEX_BASE + 16).contains(&other) {
                 let idx = (other - IDM_MON_INDEX_BASE) as usize;
@@ -390,17 +442,62 @@ impl TrayController {
             append_item(menu, IDM_TOGGLE_VISIBLE, vis_label, false);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-            // Theme presets submenu
+            // Curated Skin / Theme submenu (all 20 presets in 3 grouped sections)
             if let Ok(sub) = CreatePopupMenu() {
-                for &preset in GlassPreset::ALL {
+                let glass_and_metal = [
+                    GlassPreset::RustGlass,
+                    GlassPreset::LiquidObsidian,
+                    GlassPreset::CopperFrost,
+                    GlassPreset::FrostedClear,
+                    GlassPreset::TitaniumBrushed,
+                    GlassPreset::SapphireDepth,
+                ];
+                let palettes = [
+                    GlassPreset::CatppuccinMocha,
+                    GlassPreset::NordFrost,
+                    GlassPreset::TokyoNight,
+                    GlassPreset::GruvboxWarm,
+                    GlassPreset::RosePine,
+                    GlassPreset::EmeraldForest,
+                    GlassPreset::DraculaGlass,
+                    GlassPreset::SolarizedDark,
+                    GlassPreset::MonokaiPro,
+                ];
+                let specialty = [
+                    GlassPreset::AmberCrt,
+                    GlassPreset::InkPaper,
+                    GlassPreset::SakuraFrost,
+                    GlassPreset::MinimalDark,
+                    GlassPreset::MidnightOled,
+                ];
+
+                for &preset in &glass_and_metal {
                     append_item(
                         sub,
                         preset_to_menu_id(preset),
-                        preset.label(),
+                        tray_preset_label(preset),
                         self.cfg.material.preset == preset,
                     );
                 }
-                let label = to_wide("Theme Preset");
+                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+                for &preset in &palettes {
+                    append_item(
+                        sub,
+                        preset_to_menu_id(preset),
+                        tray_preset_label(preset),
+                        self.cfg.material.preset == preset,
+                    );
+                }
+                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+                for &preset in &specialty {
+                    append_item(
+                        sub,
+                        preset_to_menu_id(preset),
+                        tray_preset_label(preset),
+                        self.cfg.material.preset == preset,
+                    );
+                }
+                let label = to_wide("Theme / Skin");
                 let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(label.as_ptr()));
             }
 
@@ -419,6 +516,20 @@ impl TrayController {
                     self.cfg.layout.style == PillStyle::NotchAttached,
                 );
                 let label = to_wide("Layout Style");
+                let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(label.as_ptr()));
+            }
+
+            // Compact style submenu
+            if let Ok(sub) = CreatePopupMenu() {
+                for &cs in CompactStyle::ALL {
+                    append_item(
+                        sub,
+                        compact_style_to_menu_id(cs),
+                        cs.label(),
+                        self.cfg.layout.compact_style == cs,
+                    );
+                }
+                let label = to_wide("Compact Style");
                 let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, PCWSTR(label.as_ptr()));
             }
 
@@ -515,6 +626,57 @@ impl TrayController {
                 let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
                 append_item(
                     sub,
+                    IDM_MOD_PRIVACY_DOTS,
+                    "Privacy Dots (Mic/Cam)",
+                    self.cfg.modules.privacy_dots,
+                );
+                append_item(
+                    sub,
+                    IDM_MOD_BT_BATTERY,
+                    "Bluetooth Battery",
+                    self.cfg.modules.bluetooth_battery,
+                );
+                append_item(
+                    sub,
+                    IDM_MOD_AUDIO_SWITCHER,
+                    "Output Switcher",
+                    self.cfg.modules.audio_switcher,
+                );
+                append_item(
+                    sub,
+                    IDM_MOD_APP_MIXER,
+                    "Per-App Mixer",
+                    self.cfg.modules.app_mixer,
+                );
+                append_item(
+                    sub,
+                    IDM_MOD_FILE_SHELF,
+                    "File Shelf",
+                    self.cfg.modules.file_shelf,
+                );
+                append_item(
+                    sub,
+                    IDM_MOD_QUICK_UTILS,
+                    "Quick Utilities",
+                    self.cfg.modules.quick_utils,
+                );
+                append_item(sub, IDM_MOD_LYRICS, "Synced Lyrics", self.cfg.modules.lyrics);
+                append_item(
+                    sub,
+                    IDM_MOD_POMODORO,
+                    "Pomodoro Cycles",
+                    self.cfg.modules.pomodoro,
+                );
+                append_item(
+                    sub,
+                    IDM_MOD_SCRATCHPAD,
+                    "Scratchpad Notes",
+                    self.cfg.modules.scratchpad,
+                );
+                append_item(sub, IDM_MOD_OCR, "Region OCR", self.cfg.modules.ocr);
+                let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+                append_item(
+                    sub,
                     IDM_OPT_CLICK_THROUGH,
                     "Click-Through When Idle",
                     self.cfg.behavior.click_through_when_idle,
@@ -544,6 +706,7 @@ impl TrayController {
             );
             append_item(menu, IDM_OPEN_SETTINGS, "Settings…", false);
             append_item(menu, IDM_OPEN_CONFIG, "Open Config File (config.toml)", false);
+            append_item(menu, IDM_OPEN_SKINS, "Open Skins Folder", false);
             append_item(menu, IDM_RESET_DEFAULTS, "Reset Defaults", false);
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             append_item(menu, IDM_EXIT, "Exit", false);
@@ -603,6 +766,10 @@ impl TrayController {
                 self.cfg.layout.style = style;
                 config_changed = true;
             }
+            TrayAction::SetCompactStyle(compact_style) => {
+                self.cfg.layout.compact_style = compact_style;
+                config_changed = true;
+            }
             TrayAction::SetFps(fps) => {
                 self.cfg.physics.fps_cap = fps;
                 config_changed = true;
@@ -639,6 +806,46 @@ impl TrayController {
                 self.cfg.modules.launcher = !self.cfg.modules.launcher;
                 config_changed = true;
             }
+            TrayAction::TogglePrivacyDots => {
+                self.cfg.modules.privacy_dots = !self.cfg.modules.privacy_dots;
+                config_changed = true;
+            }
+            TrayAction::ToggleBluetoothBattery => {
+                self.cfg.modules.bluetooth_battery = !self.cfg.modules.bluetooth_battery;
+                config_changed = true;
+            }
+            TrayAction::ToggleAudioSwitcher => {
+                self.cfg.modules.audio_switcher = !self.cfg.modules.audio_switcher;
+                config_changed = true;
+            }
+            TrayAction::ToggleAppMixer => {
+                self.cfg.modules.app_mixer = !self.cfg.modules.app_mixer;
+                config_changed = true;
+            }
+            TrayAction::ToggleFileShelf => {
+                self.cfg.modules.file_shelf = !self.cfg.modules.file_shelf;
+                config_changed = true;
+            }
+            TrayAction::ToggleQuickUtils => {
+                self.cfg.modules.quick_utils = !self.cfg.modules.quick_utils;
+                config_changed = true;
+            }
+            TrayAction::ToggleLyrics => {
+                self.cfg.modules.lyrics = !self.cfg.modules.lyrics;
+                config_changed = true;
+            }
+            TrayAction::TogglePomodoro => {
+                self.cfg.modules.pomodoro = !self.cfg.modules.pomodoro;
+                config_changed = true;
+            }
+            TrayAction::ToggleScratchpad => {
+                self.cfg.modules.scratchpad = !self.cfg.modules.scratchpad;
+                config_changed = true;
+            }
+            TrayAction::ToggleOcr => {
+                self.cfg.modules.ocr = !self.cfg.modules.ocr;
+                config_changed = true;
+            }
             TrayAction::ToggleClickThrough => {
                 self.cfg.behavior.click_through_when_idle =
                     !self.cfg.behavior.click_through_when_idle;
@@ -670,6 +877,9 @@ impl TrayController {
             }
             TrayAction::OpenConfigFile => {
                 open_config_file(&self.cfg);
+            }
+            TrayAction::OpenSkinsFolder => {
+                open_skins_dir();
             }
             TrayAction::ResetDefaults => {
                 let keep_autostart = startup::is_enabled();
@@ -718,6 +928,14 @@ unsafe fn append_item(
     }
 }
 
+fn tray_preset_label(preset: GlassPreset) -> &'static str {
+    match preset {
+        GlassPreset::InkPaper => "Ink Paper (Light)",
+        GlassPreset::SakuraFrost => "Sakura Frost (Light)",
+        other => other.label(),
+    }
+}
+
 fn resolve_accent(cfg: &Config) -> ColorRgba {
     parse_hex_color(&cfg.material.accent_hex)
         .unwrap_or_else(|| cfg.material.preset.material_params().accent)
@@ -744,6 +962,26 @@ pub fn open_config_file(cfg: &Config) {
     }
 }
 
+/// Ensures `%APPDATA%\rust-island\skins` exists and opens it in File Explorer.
+pub fn open_skins_dir() {
+    let dir = config::skins_dir();
+    if !dir.exists() {
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    let wide_dir = to_wide(&dir.to_string_lossy());
+    // SAFETY: Standard ShellExecuteW opening the skins directory.
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide_dir.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -753,6 +991,37 @@ mod tests {
         for &preset in GlassPreset::ALL {
             let id = preset_to_menu_id(preset);
             assert_eq!(menu_id_to_action(id), Some(TrayAction::SetPreset(preset)));
+        }
+        assert_eq!(GlassPreset::ALL.len(), 20);
+        assert_eq!(tray_preset_label(GlassPreset::InkPaper), "Ink Paper (Light)");
+        assert_eq!(
+            tray_preset_label(GlassPreset::SakuraFrost),
+            "Sakura Frost (Light)"
+        );
+        for &cs in CompactStyle::ALL {
+            let id = compact_style_to_menu_id(cs);
+            assert_eq!(
+                menu_id_to_action(id),
+                Some(TrayAction::SetCompactStyle(cs))
+            );
+        }
+        assert_eq!(
+            menu_id_to_action(IDM_OPEN_SKINS),
+            Some(TrayAction::OpenSkinsFolder)
+        );
+        for (id, expected) in [
+            (IDM_MOD_PRIVACY_DOTS, TrayAction::TogglePrivacyDots),
+            (IDM_MOD_BT_BATTERY, TrayAction::ToggleBluetoothBattery),
+            (IDM_MOD_AUDIO_SWITCHER, TrayAction::ToggleAudioSwitcher),
+            (IDM_MOD_APP_MIXER, TrayAction::ToggleAppMixer),
+            (IDM_MOD_FILE_SHELF, TrayAction::ToggleFileShelf),
+            (IDM_MOD_QUICK_UTILS, TrayAction::ToggleQuickUtils),
+            (IDM_MOD_LYRICS, TrayAction::ToggleLyrics),
+            (IDM_MOD_POMODORO, TrayAction::TogglePomodoro),
+            (IDM_MOD_SCRATCHPAD, TrayAction::ToggleScratchpad),
+            (IDM_MOD_OCR, TrayAction::ToggleOcr),
+        ] {
+            assert_eq!(menu_id_to_action(id), Some(expected));
         }
         for fps in [
             FpsCap::Eco30,

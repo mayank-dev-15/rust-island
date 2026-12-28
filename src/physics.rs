@@ -8,7 +8,7 @@
 //! All coordinates and sizes are in **logical pixels (96 DPI basis)** scaled by
 //! `Config::layout.scale` via `layout::target_for_mode`.
 
-use crate::config::{Config, PhysicsConfig, PillStyle};
+use crate::config::{AnimationStyle, Config, PhysicsConfig, PillStyle};
 use crate::layout::IslandTarget;
 use crate::model::{IslandMode, IslandState, PointF};
 
@@ -276,6 +276,8 @@ pub struct MorphSnapshot {
     /// Active rubber-banded pointer drag offsets in logical pixels.
     pub drag_offset_x: f32,
     pub drag_offset_y: f32,
+    /// Smooth directional slide offset (logical px) on expanded tab switches, settling to `0.0`.
+    pub mode_slide_x: f32,
 }
 
 impl Default for MorphSnapshot {
@@ -308,8 +310,37 @@ impl Default for MorphSnapshot {
             orb_phase: 0.0,
             drag_offset_x: 0.0,
             drag_offset_y: 0.0,
+            mode_slide_x: 0.0,
         }
     }
+}
+
+/// Stable tab order used to pick directional `mode_slide_x` polarity on mode switches.
+#[inline]
+fn tab_order_index(mode: IslandMode) -> Option<i32> {
+    match mode {
+        IslandMode::ExpandedMedia => Some(0),
+        IslandMode::QuickControls => Some(1),
+        IslandMode::Telemetry => Some(2),
+        IslandMode::Timer => Some(3),
+        IslandMode::Clipboard => Some(4),
+        IslandMode::Shelf => Some(5),
+        IslandMode::Notes => Some(6),
+        IslandMode::Launcher => Some(7),
+        IslandMode::Hidden | IslandMode::Compact | IslandMode::Notification => None,
+    }
+}
+
+/// Resolved per-style dynamic gains derived from `PhysicsConfig::animation_style`.
+#[derive(Clone, Copy, Debug)]
+struct StyleDynamics {
+    stiffness: f32,
+    damping_ratio: f32,
+    mass: f32,
+    stretch_gain: f32,
+    slosh_gain: f32,
+    ripple_gain: f32,
+    max_strain: f32,
 }
 
 /// Manages all liquid morphing springs, impulses, drag gestures, and ambient wave phase.
@@ -317,11 +348,12 @@ impl Default for MorphSnapshot {
 /// Guarantees:
 /// - `tick()` returns `false` once all springs settle below subpixel epsilon (`< 0.05px`,
 ///   `< 0.05px/s`) so the host window can kill its animation timer and hit ~0% idle CPU.
-/// - Respects `PhysicsConfig::reduce_motion` by skipping stretch/squash/slosh/shimmer
-///   and snapping smoothly.
+/// - Respects `PhysicsConfig::reduce_motion` and `AnimationStyle::Reduced` by skipping
+///   stretch/squash/slosh/shimmer/breathing and snapping smoothly.
 /// - Zero runtime panics or `unwrap()`.
 pub struct PhysicsEngine {
     cfg: PhysicsConfig,
+    ambient_breathing: bool,
     scale: f32,
     width: Spring1D,
     height: Spring1D,
@@ -339,6 +371,7 @@ pub struct PhysicsEngine {
     ripple_energy: Spring1D,
     drag_x: Spring1D,
     drag_y: Spring1D,
+    mode_slide_x: Spring1D,
     active_mode: IslandMode,
     prev_mode: IslandMode,
     hovering: bool,
@@ -372,6 +405,7 @@ impl PhysicsEngine {
         };
         Self {
             cfg: cfg.physics.clone(),
+            ambient_breathing: cfg.material.ambient_breathing,
             scale: s,
             width: Spring1D::new(w),
             height: Spring1D::new(h),
@@ -389,6 +423,7 @@ impl PhysicsEngine {
             ripple_energy: Spring1D::new(0.0),
             drag_x: Spring1D::new(0.0),
             drag_y: Spring1D::new(0.0),
+            mode_slide_x: Spring1D::new(0.0),
             active_mode: IslandMode::Compact,
             prev_mode: IslandMode::Compact,
             hovering: false,
@@ -402,15 +437,75 @@ impl PhysicsEngine {
         }
     }
 
-    /// Live-retunes spring stiffness, damping, mass, style blend, and motion prefs.
+    #[inline]
+    fn effective_reduce_motion(&self) -> bool {
+        self.cfg.reduce_motion || matches!(self.cfg.animation_style, AnimationStyle::Reduced)
+    }
+
+    #[inline]
+    fn effective_dynamics(&self) -> StyleDynamics {
+        let k = self.cfg.stiffness;
+        let z = self.cfg.damping_ratio;
+        let m = self.cfg.mass;
+        match self.cfg.animation_style {
+            AnimationStyle::Liquid => StyleDynamics {
+                stiffness: k,
+                damping_ratio: z,
+                mass: m,
+                stretch_gain: 1.0,
+                slosh_gain: 1.0,
+                ripple_gain: 1.0,
+                max_strain: MAX_STRAIN,
+            },
+            AnimationStyle::Silk => StyleDynamics {
+                stiffness: k.min(300.0),
+                damping_ratio: z.max(1.0),
+                mass: m.max(1.0),
+                stretch_gain: 0.25,
+                slosh_gain: 0.0,
+                ripple_gain: 0.0,
+                max_strain: 0.05,
+            },
+            AnimationStyle::Snappy => StyleDynamics {
+                stiffness: k.max(540.0),
+                damping_ratio: z.clamp(0.86, 0.94),
+                mass: m.min(0.92),
+                stretch_gain: 0.65,
+                slosh_gain: 0.35,
+                ripple_gain: 0.55,
+                max_strain: 0.10,
+            },
+            AnimationStyle::Jelly => StyleDynamics {
+                stiffness: k.clamp(260.0, 380.0),
+                damping_ratio: z.min(0.54),
+                mass: m,
+                stretch_gain: 1.45,
+                slosh_gain: 1.85,
+                ripple_gain: 1.75,
+                max_strain: 0.18,
+            },
+            AnimationStyle::Reduced => StyleDynamics {
+                stiffness: 420.0,
+                damping_ratio: 1.0,
+                mass: 1.0,
+                stretch_gain: 0.0,
+                slosh_gain: 0.0,
+                ripple_gain: 0.0,
+                max_strain: 0.0,
+            },
+        }
+    }
+
+    /// Live-retunes spring stiffness, damping, mass, style blend, breathing, and motion prefs.
     pub fn update_config(&mut self, cfg: &Config) {
         self.cfg = cfg.physics.clone();
+        self.ambient_breathing = cfg.material.ambient_breathing;
         self.scale = cfg.layout.scale.clamp(0.5, 3.0);
         self.notch_blend.target = match cfg.layout.style {
             PillStyle::NotchAttached => 1.0,
             PillStyle::FloatingPill => 0.0,
         };
-        if self.cfg.reduce_motion {
+        if self.effective_reduce_motion() {
             self.snap_to_target();
         } else {
             self.animating = true;
@@ -422,6 +517,8 @@ impl PhysicsEngine {
         let mode_changed = target.mode != self.active_mode;
         let prev_w = self.width.target;
         let prev_h = self.height.target;
+        let reduce = self.effective_reduce_motion();
+        let dyn_cfg = self.effective_dynamics();
 
         if mode_changed {
             self.prev_mode = self.active_mode;
@@ -430,20 +527,48 @@ impl PhysicsEngine {
             self.mode_blend.velocity = 0.0;
             self.mode_blend.target = 1.0;
 
-            self.content_alpha.value = 0.18;
+            self.content_alpha.value = if reduce { 1.0 } else { 0.18 };
             self.content_alpha.velocity = 0.0;
             self.content_alpha.target = 1.0;
 
             self.expand_progress.target = if target.mode.is_expanded() { 1.0 } else { 0.0 };
 
-            if !self.cfg.reduce_motion {
+            if !reduce {
                 let dw = target.size.width - prev_w;
                 let dh = target.size.height - prev_h;
                 let expand_sign = if dw + dh >= 0.0 { 1.0 } else { -1.0 };
                 // Subtle micro-impulse giving transitions a tactile liquid snap.
                 let energy = ((dw.abs() + dh.abs()) / 340.0).clamp(0.18, 0.85);
-                self.ripple_energy.impulse(energy * 2.8);
-                self.slosh_y.impulse(expand_sign * energy * 18.0);
+                self.ripple_energy
+                    .impulse(energy * 2.8 * dyn_cfg.ripple_gain);
+                self.slosh_y
+                    .impulse(expand_sign * energy * 18.0 * dyn_cfg.slosh_gain);
+
+                // Directional slide offset for smooth tab-to-tab transitions.
+                let slide_dir = match (tab_order_index(self.prev_mode), tab_order_index(target.mode))
+                {
+                    (Some(a), Some(b)) if a != b => {
+                        if b > a {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    }
+                    _ => 0.0,
+                };
+                if slide_dir != 0.0 {
+                    let slide_amp = match self.cfg.animation_style {
+                        AnimationStyle::Snappy => 10.0,
+                        AnimationStyle::Jelly => 22.0,
+                        AnimationStyle::Silk => 14.0,
+                        _ => 16.0,
+                    };
+                    self.mode_slide_x.value = slide_dir * slide_amp * self.scale;
+                    self.mode_slide_x.velocity = 0.0;
+                    self.mode_slide_x.target = 0.0;
+                    self.slosh_x
+                        .impulse(slide_dir * 16.0 * self.scale * dyn_cfg.slosh_gain);
+                }
             }
             self.animating = true;
         }
@@ -464,7 +589,7 @@ impl PhysicsEngine {
         self.offset_y.target = target.offset_y;
         self.radius.target = target_r;
 
-        if self.cfg.reduce_motion {
+        if reduce {
             self.snap_to_target();
         } else if mode_changed || geometry_changed {
             self.animating = true;
@@ -473,37 +598,42 @@ impl PhysicsEngine {
 
     /// Injects an omnidirectional energy impulse (e.g. click, alert, power plug).
     pub fn pulse(&mut self, energy: f32) {
-        if self.cfg.reduce_motion || !energy.is_finite() {
+        if self.effective_reduce_motion() || !energy.is_finite() {
             return;
         }
         let e = energy.clamp(0.0, 2.0);
         if e <= 0.001 {
             return;
         }
-        self.ripple_energy.impulse(e * 4.5);
-        self.width.impulse(e * 55.0 * self.scale);
-        self.height.impulse(-e * 12.0 * self.scale);
+        let dyn_cfg = self.effective_dynamics();
+        self.ripple_energy.impulse(e * 4.5 * dyn_cfg.ripple_gain);
+        self.width.impulse(e * 55.0 * self.scale * dyn_cfg.stretch_gain);
+        self.height
+            .impulse(-e * 12.0 * self.scale * dyn_cfg.stretch_gain);
         self.animating = true;
     }
 
     /// Injects a directional liquid slosh impulse (e.g. track switch, volume nudge).
     pub fn pulse_directional(&mut self, energy: f32, dir_x: f32, dir_y: f32) {
-        if self.cfg.reduce_motion || !energy.is_finite() {
+        if self.effective_reduce_motion() || !energy.is_finite() {
             return;
         }
         let e = energy.clamp(0.0, 2.0);
         if e <= 0.001 {
             return;
         }
+        let dyn_cfg = self.effective_dynamics();
         let mag = dir_x.hypot(dir_y);
         let (nx, ny) = if mag > 1e-4 && mag.is_finite() {
             (dir_x / mag, dir_y / mag)
         } else {
             (1.0, 0.0)
         };
-        self.ripple_energy.impulse(e * 3.8);
-        self.slosh_x.impulse(nx * e * 42.0 * self.scale);
-        self.slosh_y.impulse(ny * e * 24.0 * self.scale);
+        self.ripple_energy.impulse(e * 3.8 * dyn_cfg.ripple_gain);
+        self.slosh_x
+            .impulse(nx * e * 42.0 * self.scale * dyn_cfg.slosh_gain);
+        self.slosh_y
+            .impulse(ny * e * 24.0 * self.scale * dyn_cfg.slosh_gain);
         self.animating = true;
     }
 
@@ -527,14 +657,20 @@ impl PhysicsEngine {
 
     /// Updates hover state and normalized cursor coordinates (`-1.0..=1.0`).
     pub fn set_hover(&mut self, hovering: bool, cursor_norm: Option<PointF>) {
+        let reduce = self.effective_reduce_motion();
+        let dyn_cfg = self.effective_dynamics();
         if self.hovering != hovering {
             self.hovering = hovering;
             self.hover.target = if hovering { 1.0 } else { 0.0 };
-            if self.cfg.reduce_motion {
+            if reduce {
                 self.hover.snap(self.hover.target);
             } else {
                 if hovering {
-                    self.ripple_energy.impulse(1.2);
+                    self.ripple_energy.impulse(1.2 * dyn_cfg.ripple_gain);
+                    if matches!(self.cfg.animation_style, AnimationStyle::Jelly) {
+                        self.width.impulse(28.0 * self.scale);
+                        self.height.impulse(-8.0 * self.scale);
+                    }
                 }
                 self.animating = true;
             }
@@ -553,15 +689,21 @@ impl PhysicsEngine {
 
     /// Updates pressed state with crisp tactile spring compression.
     pub fn set_pressed(&mut self, pressed: bool) {
+        let reduce = self.effective_reduce_motion();
+        let dyn_cfg = self.effective_dynamics();
         if self.pressed != pressed {
             self.pressed = pressed;
             self.press.target = if pressed { 1.0 } else { 0.0 };
-            if self.cfg.reduce_motion {
+            if reduce {
                 self.press.snap(self.press.target);
             } else {
                 if !pressed {
                     // Subtle release pop back up.
-                    self.ripple_energy.impulse(1.4);
+                    self.ripple_energy.impulse(1.4 * dyn_cfg.ripple_gain);
+                    if matches!(self.cfg.animation_style, AnimationStyle::Jelly) {
+                        self.width.impulse(36.0 * self.scale);
+                        self.height.impulse(-12.0 * self.scale);
+                    }
                 }
                 self.animating = true;
             }
@@ -633,6 +775,7 @@ impl PhysicsEngine {
         self.ripple_energy.snap(0.0);
         self.drag_x.snap(self.drag_x.target);
         self.drag_y.snap(self.drag_y.target);
+        self.mode_slide_x.snap(0.0);
         self.animating = false;
     }
 
@@ -642,12 +785,13 @@ impl PhysicsEngine {
         self.animating
     }
 
-    /// Returns `true` when ambient wave/orb/equalizer animation should advance.
+    /// Returns `true` when ambient wave/orb/equalizer/breathing animation should advance.
     ///
-    /// Strictly `false` when hidden, fullscreen-occluded, `reduce_motion` is enabled,
-    /// or no continuous live source (playing media or active timer view) is running.
+    /// Strictly `false` when hidden, fullscreen-occluded, `reduce_motion` / `AnimationStyle::Reduced`
+    /// is active, or when neither playing media, active timer view, nor opt-in `ambient_breathing`
+    /// is enabled (keeping true idle at `0.00%` CPU).
     pub fn should_tick_ambient(&self, state: &IslandState) -> bool {
-        if self.cfg.reduce_motion
+        if self.effective_reduce_motion()
             || state.fullscreen_occluded
             || matches!(state.mode, IslandMode::Hidden)
         {
@@ -655,7 +799,7 @@ impl PhysicsEngine {
         }
         let media_live = state.media.is_playing();
         let timer_live = state.timer.running && matches!(state.mode, IslandMode::Timer);
-        media_live || timer_live
+        media_live || timer_live || self.ambient_breathing
     }
 
     /// Current ambient orb/wave phase (`0.0..1.0`).
@@ -664,13 +808,13 @@ impl PhysicsEngine {
         self.orb_phase
     }
 
-    /// Theoretical maximum step overshoot ratio for the current damping config.
+    /// Theoretical maximum step overshoot ratio for the current effective damping config.
     #[inline]
     pub fn max_overshoot_factor(&self) -> f32 {
-        if self.cfg.reduce_motion {
+        if self.effective_reduce_motion() {
             0.0
         } else {
-            step_overshoot_ratio(self.cfg.damping_ratio)
+            step_overshoot_ratio(self.effective_dynamics().damping_ratio)
         }
     }
 
@@ -690,14 +834,15 @@ impl PhysicsEngine {
             self.shimmer_phase = (self.shimmer_phase + dt * 0.45).fract();
         }
 
-        if self.cfg.reduce_motion {
+        if self.effective_reduce_motion() {
             self.snap_to_target();
             return false;
         }
 
-        let k = self.cfg.stiffness;
-        let z = self.cfg.damping_ratio;
-        let m = self.cfg.mass;
+        let dyn_cfg = self.effective_dynamics();
+        let k = dyn_cfg.stiffness;
+        let z = dyn_cfg.damping_ratio;
+        let m = dyn_cfg.mass;
 
         self.width.step(dt, k, z, m);
         self.height.step(dt, k, z, m);
@@ -708,15 +853,27 @@ impl PhysicsEngine {
 
         self.hover.step(dt, 440.0, 0.90, 1.0);
         self.press.step(dt, 680.0, 0.88, 1.0);
-        self.content_alpha.step(dt, 320.0, 0.96, 1.0);
-        self.mode_blend.step(dt, 290.0, 0.92, 1.0);
+        let fade_k = match self.cfg.animation_style {
+            AnimationStyle::Snappy => 460.0,
+            AnimationStyle::Silk => 260.0,
+            _ => 320.0,
+        };
+        self.content_alpha.step(dt, fade_k, 0.96, 1.0);
+        self.mode_blend.step(dt, fade_k * 0.92, 0.94, 1.0);
         self.expand_progress.step(dt, k, z.max(0.75), m);
         self.notch_blend.step(dt, 360.0, 0.96, 1.0);
+        self.mode_slide_x.step(dt, k.max(300.0), z.max(0.86), 1.0);
 
         // Liquid slosh & ripple decay with slight bounce for organic fluid feel.
-        self.slosh_x.step(dt, 240.0, 0.62, 1.0);
-        self.slosh_y.step(dt, 260.0, 0.66, 1.0);
-        self.ripple_energy.step(dt, 210.0, 0.72, 1.0);
+        let slosh_z = match self.cfg.animation_style {
+            AnimationStyle::Jelly => 0.44,
+            AnimationStyle::Silk => 1.0,
+            AnimationStyle::Snappy => 0.82,
+            _ => 0.62,
+        };
+        self.slosh_x.step(dt, 240.0, slosh_z, 1.0);
+        self.slosh_y.step(dt, 260.0, slosh_z.max(0.48), 1.0);
+        self.ripple_energy.step(dt, 210.0, slosh_z.max(0.52), 1.0);
 
         // Drag springs follow tightly while dragging and snap elastically on release.
         let (drag_k, drag_z) = if self.dragging {
@@ -751,6 +908,7 @@ impl PhysicsEngine {
             && self.ripple_energy.is_settled(EPS_UNIT_VAL, EPS_UNIT_VEL)
             && self.drag_x.is_settled(pos_eps, vel_eps)
             && self.drag_y.is_settled(pos_eps, vel_eps)
+            && self.mode_slide_x.is_settled(pos_eps, vel_eps)
             && !self.dragging;
 
         if settled {
@@ -767,29 +925,31 @@ impl PhysicsEngine {
         let vy = self.height.velocity;
         let speed = vx.hypot(vy);
         let vel_mag = (speed / 950.0).clamp(0.0, 1.0);
+        let reduce = self.effective_reduce_motion();
+        let dyn_cfg = self.effective_dynamics();
 
         // Area-preserving velocity squash & stretch:
         // Expanding horizontally produces positive strain (wider X, slightly shorter Y).
         // Expanding vertically produces negative strain (taller Y, slightly narrower X).
         // Using `exp(+s)` and `exp(-s)` guarantees `fx * fy == 1.0` exactly!
-        let (scale_x, scale_y, skew_x) = if self.cfg.reduce_motion {
+        let (scale_x, scale_y, skew_x) = if reduce {
             (1.0, 1.0, 0.0)
         } else {
             let axis_bias = ((vx.abs() - vy.abs()) / 950.0).clamp(-1.0, 1.0);
-            let stretch_coeff = self.cfg.stretch_amount.clamp(0.0, 0.6);
-            let squash_coeff = self.cfg.squash_amount.clamp(0.0, 0.45);
+            let stretch_coeff = self.cfg.stretch_amount.clamp(0.0, 0.6) * dyn_cfg.stretch_gain;
+            let squash_coeff = self.cfg.squash_amount.clamp(0.0, 0.45) * dyn_cfg.stretch_gain;
             let avg_gain = 0.5 * (stretch_coeff + squash_coeff);
-            let ripple = self.ripple_energy.value.clamp(-0.6, 0.6) * 0.04;
+            let ripple = self.ripple_energy.value.clamp(-0.8, 0.8) * 0.04 * dyn_cfg.ripple_gain;
             let raw_strain = axis_bias * vel_mag * avg_gain + ripple;
-            let strain = raw_strain.clamp(-MAX_STRAIN, MAX_STRAIN);
+            let strain = raw_strain.clamp(-dyn_cfg.max_strain, dyn_cfg.max_strain);
 
             let area_sx = strain.exp();
             let area_sy = (-strain).exp();
 
             // Subtle uniform hover pop & press compression layered after liquid strain.
             let uniform = 1.0 + self.hover.value * 0.014 - self.press.value * 0.032;
-            let sx = (area_sx * uniform).clamp(0.84, 1.18);
-            let sy = (area_sy * uniform).clamp(0.84, 1.18);
+            let sx = (area_sx * uniform).clamp(0.80, 1.22);
+            let sy = (area_sy * uniform).clamp(0.80, 1.22);
 
             // Subtle liquid shear from horizontal movement & slosh.
             let skew = ((self.offset_x.velocity * 0.00018) + (self.slosh_x.value * 0.0022))
@@ -797,7 +957,7 @@ impl PhysicsEngine {
             (sx, sy, skew)
         };
 
-        let hover_lift = if self.cfg.reduce_motion {
+        let hover_lift = if reduce {
             0.0
         } else {
             self.hover.value.clamp(0.0, 1.0) * self.cfg.hover_lift.clamp(0.0, 8.0) * self.scale
@@ -838,6 +998,7 @@ impl PhysicsEngine {
             orb_phase: self.orb_phase,
             drag_offset_x: self.drag_x.value,
             drag_offset_y: self.drag_y.value,
+            mode_slide_x: self.mode_slide_x.value,
         }
     }
 }
@@ -1089,5 +1250,100 @@ mod tests {
         assert_eq!(s.scale_x, 1.0);
         assert_eq!(s.scale_y, 1.0);
         assert_eq!(s.hover_lift, 0.0);
+    }
+
+    #[test]
+    fn animation_styles_exhibit_distinct_dynamics() {
+        let state = IslandState::default();
+
+        // Silk never overshoots.
+        let mut silk_cfg = Config::default();
+        silk_cfg.physics.animation_style = AnimationStyle::Silk;
+        let mut silk = PhysicsEngine::new(&silk_cfg);
+        silk.set_target(&make_target(IslandMode::ExpandedMedia, 440.0, 148.0, 28.0));
+        let mut silk_max_w = 0.0_f32;
+        while silk.tick(1.0 / 60.0, &state) {
+            silk_max_w = silk_max_w.max(silk.snapshot().width);
+        }
+        assert!(silk_max_w <= 440.05, "Silk must not overshoot: {silk_max_w}");
+
+        // Jelly overshoots strongly and wobbles more than Liquid.
+        let mut jelly_cfg = Config::default();
+        jelly_cfg.physics.animation_style = AnimationStyle::Jelly;
+        let mut jelly = PhysicsEngine::new(&jelly_cfg);
+        jelly.set_target(&make_target(IslandMode::ExpandedMedia, 440.0, 148.0, 28.0));
+        let mut jelly_max_w = 0.0_f32;
+        while jelly.tick(1.0 / 60.0, &state) {
+            jelly_max_w = jelly_max_w.max(jelly.snapshot().width);
+        }
+        assert!(jelly_max_w > 460.0, "Jelly should overshoot strongly: {jelly_max_w}");
+        assert!(!jelly.is_animating());
+
+        // Reduced snaps instantly.
+        let mut red_cfg = Config::default();
+        red_cfg.physics.animation_style = AnimationStyle::Reduced;
+        let mut red = PhysicsEngine::new(&red_cfg);
+        red.set_target(&make_target(IslandMode::ExpandedMedia, 440.0, 148.0, 28.0));
+        assert!(!red.is_animating());
+        assert_eq!(red.snapshot().mode_slide_x, 0.0);
+
+        // Snappy settles faster than Silk.
+        let mut snap_cfg = Config::default();
+        snap_cfg.physics.animation_style = AnimationStyle::Snappy;
+        let mut snappy = PhysicsEngine::new(&snap_cfg);
+        snappy.set_target(&make_target(IslandMode::ExpandedMedia, 440.0, 148.0, 28.0));
+        let mut snap_frames = 0;
+        while snappy.tick(1.0 / 60.0, &state) {
+            snap_frames += 1;
+        }
+        let mut silk2 = PhysicsEngine::new(&silk_cfg);
+        silk2.set_target(&make_target(IslandMode::ExpandedMedia, 440.0, 148.0, 28.0));
+        let mut silk_frames = 0;
+        while silk2.tick(1.0 / 60.0, &state) {
+            silk_frames += 1;
+        }
+        assert!(
+            snap_frames < silk_frames,
+            "Snappy ({snap_frames}) should settle faster than Silk ({silk_frames})"
+        );
+    }
+
+    #[test]
+    fn ambient_breathing_gates_ambient_ticking() {
+        let mut cfg = Config::default();
+        let state = IslandState::default();
+        let mut eng = PhysicsEngine::new(&cfg);
+        assert!(!eng.should_tick_ambient(&state));
+
+        cfg.material.ambient_breathing = true;
+        eng.update_config(&cfg);
+        assert!(eng.should_tick_ambient(&state));
+        let p0 = eng.ambient_phase();
+        eng.tick(0.05, &state);
+        assert!(eng.ambient_phase() > p0);
+
+        // Reduced animation style overrides ambient breathing.
+        cfg.physics.animation_style = AnimationStyle::Reduced;
+        eng.update_config(&cfg);
+        assert!(!eng.should_tick_ambient(&state));
+    }
+
+    #[test]
+    fn mode_slide_x_tracks_tab_direction_and_converges_to_zero() {
+        let cfg = Config::default();
+        let state = IslandState::default();
+        let mut eng = PhysicsEngine::new(&cfg);
+        eng.set_target(&make_target(IslandMode::ExpandedMedia, 440.0, 148.0, 28.0));
+        eng.snap_to_target();
+
+        eng.set_target(&make_target(IslandMode::Shelf, 440.0, 196.0, 26.0));
+        assert!(eng.snapshot().mode_slide_x > 0.0);
+        while eng.tick(1.0 / 60.0, &state) {}
+        assert_eq!(eng.snapshot().mode_slide_x, 0.0);
+
+        eng.set_target(&make_target(IslandMode::QuickControls, 440.0, 138.0, 26.0));
+        assert!(eng.snapshot().mode_slide_x < 0.0);
+        while eng.tick(1.0 / 60.0, &state) {}
+        assert_eq!(eng.snapshot().mode_slide_x, 0.0);
     }
 }

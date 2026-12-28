@@ -2,7 +2,7 @@
 //!
 //! Zero emojis, zero harsh gradients, zero allocations in hot paths.
 
-use crate::config::{Config, MaterialParams};
+use crate::config::{CompactStyle, Config, EqStyle, MaterialParams};
 use crate::layout::LayoutFrame;
 use crate::model::{
     ColorRgba, ControlId, IslandMode, IslandState, NotificationKind, RectF,
@@ -123,7 +123,7 @@ impl<'a> ViewContext<'a> {
     #[inline]
     fn surface_chip(&self, alpha_mul: f32) -> ColorRgba {
         if self.light {
-            ColorRgba::new(0.06, 0.08, 0.12, 0.07 * alpha_mul * self.alpha)
+            ColorRgba::new(0.08, 0.07, 0.06, 0.085 * alpha_mul * self.alpha)
         } else {
             ColorRgba::new(1.0, 0.96, 0.92, 0.065 * alpha_mul * self.alpha)
         }
@@ -132,7 +132,7 @@ impl<'a> ViewContext<'a> {
     #[inline]
     fn border_hairline(&self, alpha_mul: f32) -> ColorRgba {
         if self.light {
-            ColorRgba::new(0.08, 0.10, 0.14, 0.14 * alpha_mul * self.alpha)
+            ColorRgba::new(0.10, 0.09, 0.08, 0.18 * alpha_mul * self.alpha)
         } else {
             self.mat.rim.with_alpha(0.18 * alpha_mul * self.alpha)
         }
@@ -217,6 +217,14 @@ pub fn render_active_view(
             draw_expanded_header(&mut ctx, mode);
             draw_clipboard(&mut ctx);
         }
+        IslandMode::Shelf => {
+            draw_expanded_header(&mut ctx, mode);
+            draw_shelf(&mut ctx);
+        }
+        IslandMode::Notes => {
+            draw_expanded_header(&mut ctx, mode);
+            draw_notes(&mut ctx);
+        }
         IslandMode::Launcher => {
             draw_expanded_header(&mut ctx, mode);
             draw_launcher(&mut ctx);
@@ -275,7 +283,97 @@ fn draw_compact(ctx: &mut ViewContext<'_>) {
     }
 
     let cy = pill.y + pill.height * 0.5;
+    let cx = pill.x + pill.width * 0.5;
     let art_slot = slots.artwork;
+
+    // Respect user's `CompactStyle` preference when not showing transient volume HUD.
+    match ctx.cfg.layout.compact_style {
+        CompactStyle::Minimal => {
+            if ctx.state.media.is_playing() {
+                draw_round_rect(
+                    ctx.buf,
+                    RectF::from_center(cx, cy, (28.0 * u).min(pill.width * 0.36), 3.0 * u),
+                    1.5 * u,
+                    ctx.accent(0.90),
+                    None,
+                );
+            } else if ctx.state.power.charging {
+                draw_glow_dot(ctx.buf, cx, cy, 3.0 * u, ColorRgba::from_rgb_u8(126, 198, 134).with_alpha(ctx.alpha), u);
+            } else {
+                draw_glow_dot(ctx.buf, cx, cy, 2.8 * u, ctx.accent(0.86), u);
+            }
+            draw_privacy_dots(ctx, pill.right() - 12.0 * u, cy);
+            return;
+        }
+        CompactStyle::Clock => {
+            let txt = if ctx.state.timer.running {
+                format_mmss(ctx.state.timer.display_secs(ctx.state.now_ms))
+            } else {
+                ctx.state.compact_clock.clone()
+            };
+            if !txt.is_empty() {
+                ctx.text.draw_text(
+                    ctx.buf,
+                    &txt,
+                    pill.inset(10.0 * u, 0.0),
+                    TextStyle::new(12.5 * u, TextWeight::SemiBold, ctx.text_pri(0.95))
+                        .align(TextAlign::Center)
+                        .tabular(),
+                );
+            }
+            draw_privacy_dots(ctx, pill.right() - 12.0 * u, cy);
+            return;
+        }
+        CompactStyle::Waveform => {
+            let playing = ctx.state.media.is_playing();
+            let eq_w = (46.0 * u).min(pill.width * 0.55);
+            let eq_rect = RectF::from_center(cx, cy, eq_w, (14.0 * u).min(pill.height * 0.52));
+            draw_equalizer(
+                ctx.buf,
+                eq_rect,
+                ctx.state.now_ms,
+                playing,
+                ctx.accent(0.95),
+                ctx.mat.rim.with_alpha(0.75 * ctx.alpha),
+                7,
+                ctx.mat.eq_style,
+                u,
+            );
+            draw_privacy_dots(ctx, pill.right() - 12.0 * u, cy);
+            return;
+        }
+        CompactStyle::Battery => {
+            if let Some(pct) = ctx.state.power.percent {
+                let fill = if pct <= 20 && !ctx.state.power.charging {
+                    ColorRgba::from_rgb_u8(226, 98, 72).with_alpha(ctx.alpha)
+                } else if ctx.state.power.charging {
+                    ColorRgba::from_rgb_u8(126, 198, 134).with_alpha(ctx.alpha)
+                } else {
+                    ctx.text_pri(0.90)
+                };
+                draw_battery_icon(ctx.buf, cx - 22.0 * u, cy, 18.0 * u, pct as f32 / 100.0, ctx.text_sec(0.72), fill, ctx.state.power.charging);
+                ctx.text.draw_text(
+                    ctx.buf,
+                    &format!("{pct}%"),
+                    RectF::new(cx - 8.0 * u, pill.y, 44.0 * u, pill.height),
+                    TextStyle::new(12.0 * u, TextWeight::SemiBold, ctx.text_pri(0.94))
+                        .align(TextAlign::Left)
+                        .tabular(),
+                );
+            } else {
+                draw_icon(ctx.buf, Icon::Bolt, cx - 18.0 * u, cy, 13.0 * u, ctx.accent(0.92));
+                ctx.text.draw_text(
+                    ctx.buf,
+                    "AC Power",
+                    RectF::new(cx - 8.0 * u, pill.y, 58.0 * u, pill.height),
+                    TextStyle::new(11.0 * u, TextWeight::Medium, ctx.text_pri(0.90)),
+                );
+            }
+            draw_privacy_dots(ctx, pill.right() - 12.0 * u, cy);
+            return;
+        }
+        CompactStyle::Full => {}
+    }
 
     // Left micro-status: album art thumb / live equalizer / active timer ring / subtle rust dot.
     if ctx.state.media.has_media() && ctx.state.media.is_playing() {
@@ -293,6 +391,7 @@ fn draw_compact(ctx: &mut ViewContext<'_>) {
             ctx.accent(0.95),
             ctx.mat.rim.with_alpha(0.75 * ctx.alpha),
             4,
+            ctx.mat.eq_style,
             u,
         );
     } else if ctx.state.timer.running {
@@ -349,10 +448,16 @@ fn draw_compact(ctx: &mut ViewContext<'_>) {
         ctx.text.draw_text(ctx.buf, &mid_text, center_rect, style);
     }
 
-    // Right micro-indicator: battery glyph if on battery, muted icon if muted, or subtle copper pill.
+    // Right micro-indicator: privacy dots + battery/muted/toast indicator.
     let trail = slots.trailing_badge;
+    let mut right_edge = trail.right() - 10.0 * u;
+    if ctx.cfg.modules.privacy_dots && (ctx.state.privacy.mic_active || ctx.state.privacy.camera_active) {
+        draw_privacy_dots(ctx, right_edge, cy);
+        let dots = u8::from(ctx.state.privacy.mic_active) + u8::from(ctx.state.privacy.camera_active);
+        right_edge -= (dots as f32) * 9.0 * u + 4.0 * u;
+    }
     if ctx.state.audio.muted {
-        draw_icon(ctx.buf, Icon::SpeakerMute, trail.right() - 10.0 * u, cy, 12.0 * u, ctx.text_sec(0.8));
+        draw_icon(ctx.buf, Icon::SpeakerMute, right_edge, cy, 12.0 * u, ctx.text_sec(0.8));
     } else if let Some(pct) = ctx.state.power.percent {
         let fill = if pct <= 20 && !ctx.state.power.charging {
             ColorRgba::from_rgb_u8(226, 98, 72).with_alpha(ctx.alpha)
@@ -363,7 +468,7 @@ fn draw_compact(ctx: &mut ViewContext<'_>) {
         };
         draw_battery_icon(
             ctx.buf,
-            trail.right() - 11.0 * u,
+            right_edge - 1.0 * u,
             cy,
             15.0 * u,
             pct as f32 / 100.0,
@@ -372,7 +477,25 @@ fn draw_compact(ctx: &mut ViewContext<'_>) {
             ctx.state.power.charging,
         );
     } else if ctx.state.toast_count > 0 {
-        draw_glow_dot(ctx.buf, trail.right() - 8.0 * u, cy, 2.8 * u, ctx.accent(0.85), u);
+        draw_glow_dot(ctx.buf, right_edge + 2.0 * u, cy, 2.8 * u, ctx.accent(0.85), u);
+    }
+}
+
+/// iOS-style Mic (amber `#F59E0B`) & Camera (green `#22C55E`) privacy indicator dots.
+fn draw_privacy_dots(ctx: &mut ViewContext<'_>, right_cx: f32, cy: f32) {
+    if !ctx.cfg.modules.privacy_dots {
+        return;
+    }
+    let u = ctx.u;
+    let mut x = right_cx;
+    if ctx.state.privacy.camera_active {
+        let green = ColorRgba::from_rgb_u8(34, 197, 94).with_alpha(0.96 * ctx.alpha);
+        draw_glow_dot(ctx.buf, x, cy, 3.0 * u, green, u);
+        x -= 9.0 * u;
+    }
+    if ctx.state.privacy.mic_active {
+        let amber = ColorRgba::from_rgb_u8(245, 158, 11).with_alpha(0.96 * ctx.alpha);
+        draw_glow_dot(ctx.buf, x, cy, 3.0 * u, amber, u);
     }
 }
 
@@ -546,7 +669,7 @@ fn draw_media_expanded(ctx: &mut ViewContext<'_>) {
         TextStyle::new(10.8 * u, TextWeight::Regular, ctx.text_sec(0.84)),
     );
 
-    // Live liquid equalizer bars.
+    // Live liquid equalizer visualizer matching user's `EqStyle`.
     draw_equalizer(
         ctx.buf,
         slots.trailing_badge.inset(2.0 * u, 3.0 * u),
@@ -555,6 +678,7 @@ fn draw_media_expanded(ctx: &mut ViewContext<'_>) {
         ctx.accent(0.95),
         ctx.mat.rim.with_alpha(0.65 * ctx.alpha),
         5,
+        ctx.mat.eq_style,
         u,
     );
 
@@ -657,6 +781,67 @@ fn draw_media_expanded(ctx: &mut ViewContext<'_>) {
             );
         }
     }
+
+    // Optional Lyrics toggle chip matching `layout.hits`.
+    let has_lyrics = !ctx.state.lyrics.lines.is_empty() || ctx.state.lyrics.loading;
+    if let Some(lr) = ctx.find_hit(ControlId::LyricsToggle) {
+        let hov = ctx.hovered(ControlId::LyricsToggle);
+        draw_round_rect(
+            ctx.buf,
+            lr,
+            lr.height * 0.5,
+            if has_lyrics {
+                ctx.accent(0.24)
+            } else if hov {
+                ctx.surface_chip(1.7)
+            } else {
+                ctx.surface_chip(0.95)
+            },
+            Some((if has_lyrics { ctx.accent(0.50) } else { ctx.border_hairline(0.6) }, 1.0 * u)),
+        );
+        draw_icon(
+            ctx.buf,
+            Icon::Lyrics,
+            lr.center().x,
+            lr.center().y,
+            (11.5 * u).min(lr.height * 0.56),
+            if has_lyrics { ctx.accent(0.98) } else { ctx.text_sec(0.80) },
+        );
+    }
+
+    // Clean synced lyric line + upcoming muted line when available in `slots.list_area`.
+    let lyric_area = slots.list_area;
+    if ctx.cfg.modules.lyrics && lyric_area.height >= 14.0 * u && lyric_area.width >= 60.0 * u {
+        let pos_ms = (media.interpolated_position_secs(ctx.state.now_ms) * 1000.0) as u64;
+        if let Some(idx) = ctx.state.lyrics.active_index.or_else(|| ctx.state.lyrics.active_line_at(pos_ms)) {
+            if let Some(cur) = ctx.state.lyrics.lines.get(idx) {
+                let h1 = if lyric_area.height >= 26.0 * u { lyric_area.height * 0.54 } else { lyric_area.height };
+                ctx.text.draw_text(
+                    ctx.buf,
+                    &cur.text,
+                    RectF::new(lyric_area.x, lyric_area.y, lyric_area.width, h1),
+                    TextStyle::new(10.0 * u, TextWeight::Medium, ctx.accent(0.96)).align(TextAlign::Center),
+                );
+                if lyric_area.height >= 26.0 * u
+                    && let Some(next) = ctx.state.lyrics.lines.get(idx + 1)
+                {
+                    ctx.text.draw_text(
+                        ctx.buf,
+                        &next.text,
+                        RectF::new(lyric_area.x, lyric_area.y + h1, lyric_area.width, lyric_area.height - h1),
+                        TextStyle::new(9.0 * u, TextWeight::Regular, ctx.text_sec(0.66)).align(TextAlign::Center),
+                    );
+                }
+            }
+        } else if ctx.state.lyrics.loading {
+            ctx.text.draw_text(
+                ctx.buf,
+                "Loading lyrics…",
+                lyric_area,
+                TextStyle::new(9.5 * u, TextWeight::Regular, ctx.text_sec(0.66)).align(TextAlign::Center),
+            );
+        }
+    }
 }
 
 fn draw_quick_controls(ctx: &mut ViewContext<'_>) {
@@ -726,57 +911,166 @@ fn draw_quick_controls(ctx: &mut ViewContext<'_>) {
             .tabular(),
     );
 
-    // Output device & battery/AC status row.
-    draw_round_rect(
-        ctx.buf,
-        slots.list_area,
-        10.0 * u,
-        ctx.surface_chip(0.85),
-        Some((ctx.border_hairline(0.55), 1.0 * u)),
-    );
-    let dev_rect = slots.title.inset(10.0 * u, 2.0 * u);
-    ctx.text.draw_text(
-        ctx.buf,
-        &audio.device_name,
-        RectF::new(dev_rect.x, slots.list_area.y + 4.0 * u, (slots.list_area.width - 110.0 * u).max(20.0 * u), 18.0 * u),
-        TextStyle::new(11.0 * u, TextWeight::Medium, ctx.text_pri(0.90)),
-    );
-    let pwr_str = if let Some(pct) = power.percent {
-        if power.charging {
-            format!("Charging · {pct}%")
-        } else if power.on_battery {
-            if let Some(secs) = power.seconds_remaining {
-                format!("Battery · {pct}% · {}h {}m", secs / 3600, (secs % 3600) / 60)
+    let has_mixer_rows = cfg_has_mixer_rows(ctx);
+    let has_dev_chips = ctx.cfg.modules.audio_switcher
+        && !ctx.state.audio_devices.is_empty()
+        && ctx.find_hit(ControlId::AudioDeviceSelect(0)).is_some();
+
+    // Audio Output Device Switcher chips matching `layout.hits` (`slots.trailing_badge`).
+    if has_dev_chips {
+        for (i, dev) in ctx.state.audio_devices.iter().enumerate() {
+            let Some(rect) = ctx.find_hit(ControlId::AudioDeviceSelect(i)) else {
+                continue;
+            };
+            let hov = ctx.hovered(ControlId::AudioDeviceSelect(i));
+            draw_round_rect(
+                ctx.buf,
+                rect,
+                rect.height * 0.5,
+                if dev.is_default {
+                    ctx.accent(0.28)
+                } else if hov {
+                    ctx.surface_chip(1.8)
+                } else {
+                    ctx.surface_chip(0.95)
+                },
+                Some((
+                    if dev.is_default { ctx.accent(0.55) } else { ctx.border_hairline(0.60) },
+                    1.0 * u,
+                )),
+            );
+            ctx.text.draw_text(
+                ctx.buf,
+                &dev.name,
+                rect.inset(6.0 * u, 0.0),
+                TextStyle::new(
+                    9.0 * u,
+                    if dev.is_default { TextWeight::SemiBold } else { TextWeight::Regular },
+                    if dev.is_default { ctx.text_pri(0.98) } else { ctx.text_sec(0.84) },
+                )
+                .align(TextAlign::Center),
+            );
+        }
+    }
+
+    if has_mixer_rows {
+        // Per-App Volume Mixer rows (label cleanly between `AppMuteToggle` and pure `AppVolumeSlider`).
+        for (i, sess) in ctx.state.app_sessions.iter().enumerate() {
+            let mr_opt = ctx.find_hit(ControlId::AppMuteToggle(i));
+            let sr_opt = ctx.find_hit(ControlId::AppVolumeSlider(i));
+            if let Some(mr) = mr_opt {
+                let hov = ctx.hovered(ControlId::AppMuteToggle(i));
+                draw_round_rect(
+                    ctx.buf,
+                    mr,
+                    mr.height * 0.5,
+                    if sess.muted {
+                        ctx.accent(0.25)
+                    } else if hov {
+                        ctx.surface_chip(1.6)
+                    } else {
+                        ctx.surface_chip(0.9)
+                    },
+                    None,
+                );
+                draw_icon(
+                    ctx.buf,
+                    volume_icon(sess.volume, sess.muted),
+                    mr.center().x,
+                    mr.center().y,
+                    (10.0 * u).min(mr.height * 0.62),
+                    if sess.muted { ctx.accent(0.95) } else { ctx.text_sec(0.85) },
+                );
+            }
+            if let (Some(mr), Some(sr)) = (mr_opt, sr_opt) {
+                let lx = mr.right() + 8.0 * u;
+                let lw = (sr.x - 8.0 * u - lx).max(0.0);
+                if lw > 12.0 * u {
+                    ctx.text.draw_text(
+                        ctx.buf,
+                        &sess.name,
+                        RectF::new(lx, sr.y, lw, sr.height),
+                        TextStyle::new(9.5 * u, TextWeight::Medium, ctx.text_pri(0.88)),
+                    );
+                }
+            }
+            if let Some(sr) = sr_opt {
+                let track_h = 5.0 * u;
+                let bar = RectF::new(sr.x, sr.center().y - track_h * 0.5, sr.width, track_h);
+                let val = if sess.muted { 0.0 } else { sess.volume.clamp(0.0, 1.0) };
+                draw_slider_track(
+                    ctx.buf,
+                    bar,
+                    val,
+                    if sess.muted { ctx.text_sec(0.5) } else { ctx.accent(0.92) },
+                    ctx.surface_chip(1.8),
+                    ctx.light,
+                    u,
+                    ctx.hovered(ControlId::AppVolumeSlider(i)),
+                    ctx.pressed(ControlId::AppVolumeSlider(i)),
+                );
+            }
+        }
+    } else if slots.list_area.height >= 28.0 * u {
+        // Fallback / classic output device & battery/AC status card.
+        draw_round_rect(
+            ctx.buf,
+            slots.list_area,
+            10.0 * u,
+            ctx.surface_chip(0.85),
+            Some((ctx.border_hairline(0.55), 1.0 * u)),
+        );
+        let dev_rect = slots.title.inset(10.0 * u, 2.0 * u);
+        ctx.text.draw_text(
+            ctx.buf,
+            &audio.device_name,
+            RectF::new(dev_rect.x, slots.list_area.y + 4.0 * u, (slots.list_area.width - 110.0 * u).max(20.0 * u), 18.0 * u),
+            TextStyle::new(11.0 * u, TextWeight::Medium, ctx.text_pri(0.90)),
+        );
+        let pwr_str = if let Some(pct) = power.percent {
+            if power.charging {
+                format!("Charging · {pct}%")
+            } else if power.on_battery {
+                if let Some(secs) = power.seconds_remaining {
+                    format!("Battery · {pct}% · {}h {}m", secs / 3600, (secs % 3600) / 60)
+                } else {
+                    format!("Battery · {pct}%")
+                }
             } else {
-                format!("Battery · {pct}%")
+                format!("AC Power · {pct}%")
             }
         } else {
-            format!("AC Power · {pct}%")
-        }
-    } else {
-        "Desktop · AC Power".to_string()
-    };
-    ctx.text.draw_text(
-        ctx.buf,
-        &pwr_str,
-        RectF::new(dev_rect.x, slots.list_area.y + 22.0 * u, (slots.list_area.width - 110.0 * u).max(20.0 * u), 16.0 * u),
-        TextStyle::new(10.0 * u, TextWeight::Regular, ctx.text_sec(0.82)).tabular(),
-    );
-
-    let badge_cy = slots.list_area.center().y;
-    let badge_cx = slots.list_area.right() - 26.0 * u;
-    if let Some(pct) = power.percent {
-        let fill = if power.charging {
-            ColorRgba::from_rgb_u8(126, 198, 134).with_alpha(ctx.alpha)
-        } else if pct <= 20 {
-            ColorRgba::from_rgb_u8(226, 98, 72).with_alpha(ctx.alpha)
-        } else {
-            ctx.accent(0.95)
+            "Desktop · AC Power".to_string()
         };
-        draw_battery_icon(ctx.buf, badge_cx, badge_cy, 22.0 * u, pct as f32 / 100.0, ctx.text_sec(0.68), fill, power.charging);
-    } else {
-        draw_icon(ctx.buf, Icon::Bolt, badge_cx, badge_cy, 15.0 * u, ctx.accent(0.88));
+        ctx.text.draw_text(
+            ctx.buf,
+            &pwr_str,
+            RectF::new(dev_rect.x, slots.list_area.y + 22.0 * u, (slots.list_area.width - 110.0 * u).max(20.0 * u), 16.0 * u),
+            TextStyle::new(10.0 * u, TextWeight::Regular, ctx.text_sec(0.82)).tabular(),
+        );
+
+        let badge_cy = slots.list_area.center().y;
+        let badge_cx = slots.list_area.right() - 26.0 * u;
+        if let Some(pct) = power.percent {
+            let fill = if power.charging {
+                ColorRgba::from_rgb_u8(126, 198, 134).with_alpha(ctx.alpha)
+            } else if pct <= 20 {
+                ColorRgba::from_rgb_u8(226, 98, 72).with_alpha(ctx.alpha)
+            } else {
+                ctx.accent(0.95)
+            };
+            draw_battery_icon(ctx.buf, badge_cx, badge_cy, 22.0 * u, pct as f32 / 100.0, ctx.text_sec(0.68), fill, power.charging);
+        } else {
+            draw_icon(ctx.buf, Icon::Bolt, badge_cx, badge_cy, 15.0 * u, ctx.accent(0.88));
+        }
     }
+}
+
+#[inline]
+fn cfg_has_mixer_rows(ctx: &ViewContext<'_>) -> bool {
+    ctx.cfg.modules.app_mixer
+        && !ctx.state.app_sessions.is_empty()
+        && ctx.find_hit(ControlId::AppMuteToggle(0)).is_some()
 }
 
 fn draw_telemetry(ctx: &mut ViewContext<'_>) {
@@ -877,7 +1171,14 @@ fn draw_timer(ctx: &mut ViewContext<'_>) {
         slots.primary_value,
         TextStyle::new(26.0 * u, TextWeight::SemiBold, ctx.text_pri(0.98)).tabular(),
     );
-    let status = if timer.running {
+    let status = if ctx.cfg.modules.pomodoro && ctx.state.pomodoro.enabled {
+        format!(
+            "{} · #{} {}",
+            ctx.state.pomodoro.phase.label(),
+            ctx.state.pomodoro.completed_sessions + 1,
+            if timer.running { "· Running" } else { "· Paused" }
+        )
+    } else if timer.running {
         format!("{} · Running", timer.label)
     } else if timer.is_stopwatch {
         "Stopwatch · Paused".to_string()
@@ -890,6 +1191,39 @@ fn draw_timer(ctx: &mut ViewContext<'_>) {
         slots.subtitle,
         TextStyle::new(10.0 * u, TextWeight::Regular, ctx.text_sec(0.78)),
     );
+
+    // Pomodoro toggle + skip controls matching `layout.hits`.
+    if ctx.cfg.modules.pomodoro {
+        if let Some(pr) = ctx.find_hit(ControlId::PomodoroToggle) {
+            let active = ctx.state.pomodoro.enabled;
+            let hov = ctx.hovered(ControlId::PomodoroToggle);
+            draw_round_rect(
+                ctx.buf,
+                pr,
+                pr.height * 0.5,
+                if active { ctx.accent(0.28) } else if hov { ctx.surface_chip(1.7) } else { ctx.surface_chip(0.95) },
+                Some((if active { ctx.accent(0.55) } else { ctx.border_hairline(0.60) }, 1.0 * u)),
+            );
+            ctx.text.draw_text(
+                ctx.buf,
+                "Pomo",
+                pr,
+                TextStyle::new(9.0 * u, TextWeight::SemiBold, if active { ctx.text_pri(0.98) } else { ctx.text_sec(0.82) })
+                    .align(TextAlign::Center),
+            );
+        }
+        if let Some(sr) = ctx.find_hit(ControlId::PomodoroSkip) {
+            let hov = ctx.hovered(ControlId::PomodoroSkip);
+            draw_round_rect(
+                ctx.buf,
+                sr,
+                sr.height * 0.5,
+                ctx.surface_chip(if hov { 1.8 } else { 1.0 }),
+                Some((ctx.border_hairline(0.60), 1.0 * u)),
+            );
+            draw_icon(ctx.buf, Icon::SkipForward, sr.center().x, sr.center().y, (10.5 * u).min(sr.height * 0.56), ctx.text_pri(0.88));
+        }
+    }
 
     if let Some(sr) = ctx.find_hit(ControlId::TimerStartPause) {
         let hov = ctx.hovered(ControlId::TimerStartPause);
@@ -1081,6 +1415,177 @@ fn draw_clipboard(ctx: &mut ViewContext<'_>) {
     }
 }
 
+fn draw_shelf(ctx: &mut ViewContext<'_>) {
+    let u = ctx.u;
+    let slots = ctx.layout.slots.clone();
+    let count = ctx.state.shelf_items.len();
+    let hdr = if count == 0 {
+        "File Shelf".to_string()
+    } else {
+        format!("Stashed files ({count})")
+    };
+    ctx.text.draw_text(
+        ctx.buf,
+        &hdr,
+        slots.title,
+        TextStyle::new(10.5 * u, TextWeight::Medium, ctx.text_sec(0.84)).tabular(),
+    );
+    if let Some(cr) = ctx.find_hit(ControlId::ShelfClear) {
+        let hov = ctx.hovered(ControlId::ShelfClear);
+        draw_round_rect(
+            ctx.buf,
+            cr,
+            cr.height * 0.5,
+            ctx.surface_chip(if hov { 1.8 } else { 0.9 }),
+            Some((ctx.border_hairline(0.65), 1.0 * u)),
+        );
+        ctx.text.draw_text(
+            ctx.buf,
+            "Clear",
+            cr,
+            TextStyle::new(9.5 * u, TextWeight::Medium, ctx.text_pri(0.86)).align(TextAlign::Center),
+        );
+    }
+
+    if count == 0 {
+        let drop_rect = slots.list_area;
+        if drop_rect.height >= 20.0 * u && drop_rect.width >= 60.0 * u {
+            draw_round_rect(
+                ctx.buf,
+                drop_rect,
+                12.0 * u,
+                ctx.surface_chip(0.55),
+                Some((ctx.border_hairline(0.95), 1.0 * u)),
+            );
+            draw_icon(
+                ctx.buf,
+                Icon::FileDoc,
+                drop_rect.center().x,
+                drop_rect.center().y - 10.0 * u,
+                18.0 * u,
+                ctx.text_sec(0.55),
+            );
+            ctx.text.draw_text(
+                ctx.buf,
+                "Drop files to stash",
+                RectF::new(drop_rect.x, drop_rect.center().y + 2.0 * u, drop_rect.width, 18.0 * u),
+                TextStyle::new(10.5 * u, TextWeight::Medium, ctx.text_sec(0.76)).align(TextAlign::Center),
+            );
+        }
+        return;
+    }
+
+    for (i, item) in ctx.state.shelf_items.iter().enumerate() {
+        let Some(open_r) = ctx.find_hit(ControlId::ShelfOpen(i)) else {
+            continue;
+        };
+        let hov = ctx.hovered(ControlId::ShelfOpen(i));
+        let row_bg = if hov { ctx.surface_chip(1.7) } else { ctx.surface_chip(0.85) };
+        draw_round_rect(
+            ctx.buf,
+            open_r,
+            8.0 * u,
+            row_bg,
+            Some((ctx.border_hairline(if hov { 0.9 } else { 0.5 }), 1.0 * u)),
+        );
+        draw_icon(
+            ctx.buf,
+            if item.is_dir { Icon::Folder } else { Icon::FileDoc },
+            open_r.x + 12.0 * u,
+            open_r.center().y,
+            12.0 * u,
+            if item.is_dir { ctx.accent(0.90) } else { ctx.text_pri(0.82) },
+        );
+        ctx.text.draw_text(
+            ctx.buf,
+            &item.name,
+            RectF::new(open_r.x + 24.0 * u, open_r.y, (open_r.width - 28.0 * u).max(0.0), open_r.height),
+            TextStyle::new(10.4 * u, TextWeight::Regular, ctx.text_pri(0.92)),
+        );
+
+        if let Some(rr) = ctx.find_hit(ControlId::ShelfReveal(i)) {
+            let rh = ctx.hovered(ControlId::ShelfReveal(i));
+            if rh {
+                draw_round_rect(ctx.buf, rr, 6.0 * u, ctx.surface_chip(1.6), None);
+            }
+            draw_icon(ctx.buf, Icon::Folder, rr.center().x, rr.center().y, 10.0 * u, ctx.text_sec(if rh { 0.98 } else { 0.72 }));
+        }
+        if let Some(xr) = ctx.find_hit(ControlId::ShelfRemove(i)) {
+            let xh = ctx.hovered(ControlId::ShelfRemove(i));
+            if xh {
+                draw_round_rect(ctx.buf, xr, 6.0 * u, ctx.surface_chip(1.6), None);
+            }
+            draw_icon(ctx.buf, Icon::Close, xr.center().x, xr.center().y, 9.0 * u, ctx.text_sec(if xh { 0.98 } else { 0.72 }));
+        }
+    }
+}
+
+fn draw_notes(ctx: &mut ViewContext<'_>) {
+    let u = ctx.u;
+    let slots = ctx.layout.slots.clone();
+    let chars = ctx.state.scratchpad_text.chars().count();
+    ctx.text.draw_text(
+        ctx.buf,
+        &format!("Scratchpad · {chars} chars"),
+        slots.title,
+        TextStyle::new(10.2 * u, TextWeight::Medium, ctx.text_sec(0.82)).tabular(),
+    );
+
+    for (id, label) in [(ControlId::ScratchpadCopy, "Copy"), (ControlId::ScratchpadClear, "Clear")] {
+        if let Some(br) = ctx.find_hit(id) {
+            let hov = ctx.hovered(id);
+            draw_round_rect(
+                ctx.buf,
+                br,
+                br.height * 0.5,
+                ctx.surface_chip(if hov { 1.8 } else { 0.95 }),
+                Some((ctx.border_hairline(0.65), 1.0 * u)),
+            );
+            ctx.text.draw_text(
+                ctx.buf,
+                label,
+                br,
+                TextStyle::new(9.2 * u, TextWeight::Medium, ctx.text_pri(0.88)).align(TextAlign::Center),
+            );
+        }
+    }
+
+    let box_r = ctx.find_hit(ControlId::ScratchpadInput).unwrap_or(slots.list_area);
+    if box_r.width >= 24.0 * u && box_r.height >= 18.0 * u {
+        let hov = ctx.hovered(ControlId::ScratchpadInput);
+        draw_round_rect(
+            ctx.buf,
+            box_r,
+            10.0 * u,
+            ctx.surface_chip(if hov { 1.15 } else { 0.85 }),
+            Some((if hov { ctx.accent(0.45) } else { ctx.border_hairline(0.65) }, 1.0 * u)),
+        );
+        let pad = 10.0 * u;
+        let inner = box_r.inset(pad, 6.0 * u);
+        if ctx.state.scratchpad_text.is_empty() {
+            ctx.text.draw_text(
+                ctx.buf,
+                "Click to type a quick note…",
+                inner,
+                TextStyle::new(10.5 * u, TextWeight::Regular, ctx.text_sec(0.60)),
+            );
+        } else {
+            // Render up to 3 crisp lines inside the scratchpad card.
+            let line_h = 16.0 * u;
+            let max_lines = (inner.height / line_h).floor().max(1.0) as usize;
+            for (li, line) in ctx.state.scratchpad_text.lines().take(max_lines).enumerate() {
+                let ly = inner.y + li as f32 * line_h;
+                ctx.text.draw_text(
+                    ctx.buf,
+                    line,
+                    RectF::new(inner.x, ly, inner.width, line_h),
+                    TextStyle::new(10.5 * u, TextWeight::Regular, ctx.text_pri(0.94)),
+                );
+            }
+        }
+    }
+}
+
 fn draw_launcher(ctx: &mut ViewContext<'_>) {
     let u = ctx.u;
     for (i, item) in ctx.state.launcher.iter().take(8).enumerate() {
@@ -1121,6 +1626,59 @@ fn draw_launcher(ctx: &mut ViewContext<'_>) {
             lbl_rect,
             TextStyle::new(10.0 * u, TextWeight::Medium, ctx.text_pri(0.90)).align(TextAlign::Center),
         );
+    }
+
+    // Compact Quick Utilities strip (`Lock`, `Sleep`, `DND`, `Pick`, `OCR`).
+    let utils = [
+        (ControlId::UtilLock, Icon::Lock, "Lock", false),
+        (ControlId::UtilSleep, Icon::Moon, "Sleep", false),
+        (ControlId::UtilDnd, Icon::Bell, "DND", ctx.state.dnd_active),
+        (ControlId::UtilColorPicker, Icon::Dropper, "Pick", false),
+        (ControlId::UtilOcr, Icon::ScanText, "OCR", false),
+    ];
+    for (id, icon, label, active) in utils {
+        let Some(rect) = ctx.find_hit(id) else {
+            continue;
+        };
+        let hov = ctx.hovered(id);
+        draw_round_rect(
+            ctx.buf,
+            rect,
+            rect.height * 0.5,
+            if active {
+                ctx.accent(0.28)
+            } else if hov {
+                ctx.surface_chip(1.75)
+            } else {
+                ctx.surface_chip(0.90)
+            },
+            Some((if active { ctx.accent(0.55) } else { ctx.border_hairline(0.60) }, 1.0 * u)),
+        );
+        let ic_col = if active { ctx.accent(0.98) } else if hov { ctx.text_pri(0.96) } else { ctx.text_sec(0.84) };
+        if rect.width >= 48.0 * u {
+            draw_icon(ctx.buf, icon, rect.x + 11.0 * u, rect.center().y, 10.5 * u, ic_col);
+            ctx.text.draw_text(
+                ctx.buf,
+                label,
+                RectF::new(rect.x + 19.0 * u, rect.y, (rect.width - 23.0 * u).max(0.0), rect.height),
+                TextStyle::new(9.0 * u, TextWeight::Medium, if active { ctx.text_pri(0.98) } else { ctx.text_pri(0.84) }),
+            );
+        } else {
+            draw_icon(ctx.buf, icon, rect.center().x, rect.center().y, 11.0 * u, ic_col);
+        }
+        // Subtle color swatch dot on `Pick` button when `last_picked_color` is populated.
+        if id == ControlId::UtilColorPicker
+            && let Some(ref hex) = ctx.state.last_picked_color
+            && let Some(swatch) = ColorRgba::from_hex(hex)
+        {
+            draw_round_rect(
+                ctx.buf,
+                RectF::from_center(rect.right() - 7.0 * u, rect.center().y, 6.0 * u, 6.0 * u),
+                3.0 * u,
+                swatch.with_alpha(ctx.alpha),
+                Some((ctx.border_hairline(0.8), 0.75 * u)),
+            );
+        }
     }
 }
 
@@ -1228,7 +1786,7 @@ fn draw_progress_ring(
     }
 }
 
-/// Live organic equalizer bars reacting gently to `now_ms`.
+/// Live organic equalizer visualizer (`Bars`, `Wave`, `Dots`, `Minimal`) reacting gently to `now_ms`.
 #[allow(clippy::too_many_arguments)]
 fn draw_equalizer(
     buf: &mut PixelBuffer,
@@ -1238,28 +1796,111 @@ fn draw_equalizer(
     primary: ColorRgba,
     secondary: ColorRgba,
     bars: usize,
+    style: EqStyle,
     u: f32,
 ) {
     if bars == 0 || rect.width < 6.0 || rect.height < 4.0 {
         return;
     }
-    let gap = (2.2 * u).max(1.0);
-    let bw = ((rect.width - gap * (bars - 1) as f32) / bars as f32).max(1.5);
     let t = (now_ms as f32) * 0.0042;
-    for i in 0..bars {
-        let fi = i as f32;
-        let level = if playing {
-            let w1 = (t * (1.25 + fi * 0.22) + fi * 1.15).sin() * 0.5 + 0.5;
-            let w2 = (t * (2.1 - fi * 0.14) + fi * 2.4).cos() * 0.5 + 0.5;
-            (0.24 + 0.72 * (w1 * 0.65 + w2 * 0.35)).clamp(0.18, 1.0)
-        } else {
-            0.22 + (fi * 1.1).sin().abs() * 0.14
-        };
-        let bh = (rect.height * level).max(bw);
-        let bx = rect.x + (bw + gap) * fi;
-        let by = rect.y + (rect.height - bh) * 0.5;
-        let col = primary.lerp(secondary, fi / (bars.max(2) - 1) as f32 * 0.45);
-        draw_round_rect(buf, RectF::new(bx, by, bw, bh), bw * 0.5, col, None);
+    match style {
+        EqStyle::Bars => {
+            let gap = (2.2 * u).max(1.0);
+            let bw = ((rect.width - gap * (bars - 1) as f32) / bars as f32).max(1.5);
+            for i in 0..bars {
+                let fi = i as f32;
+                let level = eq_level(t, fi, playing);
+                let bh = (rect.height * level).max(bw);
+                let bx = rect.x + (bw + gap) * fi;
+                let by = rect.y + (rect.height - bh) * 0.5;
+                let col = primary.lerp(secondary, fi / (bars.max(2) - 1) as f32 * 0.45);
+                draw_round_rect(buf, RectF::new(bx, by, bw, bh), bw * 0.5, col, None);
+            }
+        }
+        EqStyle::Dots => {
+            let gap = (2.6 * u).max(1.2);
+            let d = ((rect.width - gap * (bars - 1) as f32) / bars as f32)
+                .clamp(2.2 * u, (rect.height * 0.46).max(2.2 * u));
+            let travel = (rect.height - d).max(0.0);
+            let total_w = d * bars as f32 + gap * (bars - 1) as f32;
+            let start_x = rect.x + (rect.width - total_w) * 0.5;
+            for i in 0..bars {
+                let fi = i as f32;
+                let level = eq_level(t, fi, playing);
+                let cx = start_x + (d + gap) * fi + d * 0.5;
+                let cy = rect.bottom() - d * 0.5 - level * travel * 0.88;
+                let col = primary.lerp(secondary, fi / (bars.max(2) - 1) as f32 * 0.40);
+                draw_glow_dot(buf, cx, cy, d * 0.5, col, u * 0.65);
+            }
+        }
+        EqStyle::Wave => {
+            let segs = 12usize;
+            let cy = rect.center().y;
+            let amp = if playing { rect.height * 0.40 } else { rect.height * 0.12 };
+            let stroke_r = (1.15 * u).clamp(0.85, 2.0);
+            let mut px = [0.0f32; 13];
+            let mut py = [0.0f32; 13];
+            for i in 0..=segs {
+                let u_t = i as f32 / segs as f32;
+                px[i] = rect.x + u_t * rect.width;
+                let env = (u_t * std::f32::consts::PI).sin();
+                let wave = (u_t * 6.5 - t * 1.45).sin() * 0.7 + (u_t * 11.0 + t * 1.9).cos() * 0.3;
+                py[i] = cy + wave * amp * env;
+            }
+            let x0 = (rect.x - stroke_r - 1.0).floor().max(0.0) as i32;
+            let y0 = (rect.y - stroke_r - 1.0).floor().max(0.0) as i32;
+            let x1 = (rect.right() + stroke_r + 1.0).ceil().min(buf.width as f32) as i32;
+            let y1 = (rect.bottom() + stroke_r + 1.0).ceil().min(buf.height as f32) as i32;
+            let bw = buf.width as usize;
+            let inv_w = 1.0 / rect.width.max(1.0);
+            for y in y0..y1 {
+                let fy = y as f32 + 0.5;
+                let row = y as usize * bw;
+                for x in x0..x1 {
+                    let fx = x as f32 + 0.5;
+                    let mut min_d = f32::INFINITY;
+                    let si = (((fx - rect.x) * inv_w) * segs as f32).floor().clamp(0.0, (segs - 1) as f32) as usize;
+                    let lo = si.saturating_sub(1);
+                    let hi = (si + 2).min(segs);
+                    for s in lo..hi {
+                        min_d = min_d.min(sd_segment(fx, fy, px[s], py[s], px[s + 1], py[s + 1]));
+                    }
+                    let cov = sd_coverage(min_d - stroke_r);
+                    if cov > 0.002 {
+                        let col = primary.lerp(secondary, ((fx - rect.x) * inv_w).clamp(0.0, 1.0) * 0.45);
+                        buf.pixels[row + x as usize] =
+                            blend_over_straight(buf.pixels[row + x as usize], col, cov);
+                    }
+                }
+            }
+        }
+        EqStyle::Minimal => {
+            let pulse = if playing {
+                0.42 + 0.54 * ((t * 1.65).sin() * 0.5 + 0.5)
+            } else {
+                0.38
+            };
+            let w = (rect.width * pulse).max(4.0 * u);
+            let h = (2.6 * u).max(2.0);
+            draw_round_rect(
+                buf,
+                RectF::from_center(rect.center().x, rect.center().y, w, h),
+                h * 0.5,
+                primary.with_alpha(primary.a * (if playing { 0.96 } else { 0.60 })),
+                None,
+            );
+        }
+    }
+}
+
+#[inline]
+fn eq_level(t: f32, fi: f32, playing: bool) -> f32 {
+    if playing {
+        let w1 = (t * (1.25 + fi * 0.22) + fi * 1.15).sin() * 0.5 + 0.5;
+        let w2 = (t * (2.1 - fi * 0.14) + fi * 2.4).cos() * 0.5 + 0.5;
+        (0.24 + 0.72 * (w1 * 0.65 + w2 * 0.35)).clamp(0.18, 1.0)
+    } else {
+        0.22 + (fi * 1.1).sin().abs() * 0.14
     }
 }
 
@@ -1399,6 +2040,8 @@ fn tab_icon(mode: IslandMode) -> Icon {
         IslandMode::Telemetry => Icon::Activity,
         IslandMode::Timer => Icon::Timer,
         IslandMode::Clipboard => Icon::Clipboard,
+        IslandMode::Shelf => Icon::Folder,
+        IslandMode::Notes => Icon::Note,
         IslandMode::Launcher => Icon::Terminal,
         _ => Icon::ChevronRight,
     }

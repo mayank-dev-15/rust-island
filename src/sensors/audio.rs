@@ -16,27 +16,41 @@ use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Vtbl,
 };
 use windows::Win32::Media::Audio::{
-    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, EDataFlow, ERole, IMMDevice,
-    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Vtbl, MMDeviceEnumerator,
-    eConsole, eRender,
+    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, DEVICE_STATE_ACTIVE, EDataFlow, ERole,
+    IAudioSessionControl2, IAudioSessionEnumerator, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Vtbl, ISimpleAudioVolume,
+    MMDeviceEnumerator, eCommunications, eConsole, eMultimedia, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface, PCWSTR, PWSTR};
 
-use crate::model::{AppEvent, AudioState};
+use crate::model::{AppAudioSession, AppEvent, AudioDeviceInfo, AudioState};
 use crate::sensors::EventSink;
 
 /// Custom context GUID so we still emit clean state updates even when changed by our own UI.
 const RUST_ISLAND_AUDIO_CTX: GUID = GUID::from_u128(0x8e4c_7211_5b3a_4f09_9c21_1a2b3c4d5e6f);
 
+/// Undocumented Windows `IPolicyConfig` CLSID/IID used by SoundSwitch/EarTrumpet to switch
+/// the default audio playback endpoint cleanly without opening Settings.
+const CLSID_POLICY_CONFIG_CLIENT: GUID = GUID::from_u128(0x870a_f99c_171d_4f9e_af0d_e63df40c2bc9);
+const IID_POLICY_CONFIG: GUID = GUID::from_u128(0xf867_9f50_850a_41cf_9c72_430f290290c8);
+
 #[derive(Clone, Debug)]
 enum AudioCmd {
     SetVolume(f32),
     ToggleMute,
+    SetDefaultDevice(String),
+    RefreshSessions,
+    SetAppVolume(String, f32),
+    ToggleAppMute(String),
     Rebind,
     Shutdown,
 }
@@ -390,7 +404,7 @@ impl BoundEndpoint {
 
 /// Calls `IMMDevice::Activate` (vtable slot 3) with null activation params so we don't need
 /// `Win32_System_Com_StructuredStorage` or `Win32_System_Variant` enabled in `Cargo.toml`.
-fn activate_endpoint_volume(device: &IMMDevice) -> Option<IAudioEndpointVolume> {
+fn activate_com_interface<T: Interface>(device: &IMMDevice) -> Option<T> {
     type ActivateFn = unsafe extern "system" fn(
         this: *mut c_void,
         iid: *const GUID,
@@ -408,19 +422,223 @@ fn activate_endpoint_volume(device: &IMMDevice) -> Option<IAudioEndpointVolume> 
     let hr = unsafe {
         let vtbl = *(raw as *const *const usize);
         let activate: ActivateFn = std::mem::transmute(*vtbl.add(3));
-        activate(
-            raw,
-            &IAudioEndpointVolume::IID,
-            CLSCTX_ALL.0,
-            std::ptr::null(),
-            &mut out,
-        )
+        activate(raw, &T::IID, CLSCTX_ALL.0, std::ptr::null(), &mut out)
     };
     if hr.is_err() || out.is_null() {
         return None;
     }
-    // SAFETY: `Activate` returned S_OK with an owning COM interface pointer matching `IAudioEndpointVolume::IID`.
-    Some(unsafe { IAudioEndpointVolume::from_raw(out) })
+    // SAFETY: `Activate` returned S_OK with an owning COM interface pointer matching `T::IID`.
+    Some(unsafe { T::from_raw(out) })
+}
+
+fn activate_endpoint_volume(device: &IMMDevice) -> Option<IAudioEndpointVolume> {
+    activate_com_interface::<IAudioEndpointVolume>(device)
+}
+
+fn process_friendly_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: Read-only limited query handle, closed immediately below.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 260];
+    let mut size = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+    }
+    if !ok || size == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..size as usize]);
+    let file = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+    let stem = file
+        .strip_suffix(".exe")
+        .or_else(|| file.strip_suffix(".EXE"))
+        .unwrap_or(file);
+    (!stem.is_empty()).then(|| stem.to_string())
+}
+
+fn enumerate_audio_devices(enumerator: &IMMDeviceEnumerator) -> Vec<AudioDeviceInfo> {
+    let default_id = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
+        .ok()
+        .and_then(|d| read_device_id(&d));
+    let Ok(collection) = (unsafe { enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) })
+    else {
+        return Vec::new();
+    };
+    let count = unsafe { collection.GetCount() }.unwrap_or(0);
+    let mut out = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        if let Ok(dev) = unsafe { collection.Item(i) }
+            && let Some(id) = read_device_id(&dev)
+        {
+            let name = friendly_device_name(&dev);
+            let is_default = default_id.as_deref() == Some(id.as_str());
+            out.push(AudioDeviceInfo {
+                id,
+                name,
+                is_default,
+            });
+        }
+    }
+    out
+}
+
+fn set_default_audio_device(device_id: &str) -> bool {
+    type SetDefaultEndpointFn = unsafe extern "system" fn(
+        this: *mut c_void,
+        wsz_device_id: PCWSTR,
+        role: ERole,
+    ) -> HRESULT;
+
+    let Ok(policy): Result<IUnknown, _> =
+        (unsafe { CoCreateInstance(&CLSID_POLICY_CONFIG_CLIENT, None, CLSCTX_ALL) })
+    else {
+        return false;
+    };
+    let mut pc_raw: *mut c_void = std::ptr::null_mut();
+    let qi_hr = unsafe { policy.query(&IID_POLICY_CONFIG, &mut pc_raw) };
+    if qi_hr.is_err() || pc_raw.is_null() {
+        return false;
+    }
+
+    let id_w = to_wide_null(device_id);
+    let mut any_ok = false;
+    // SAFETY: `IPolicyConfig::SetDefaultEndpoint` is vtable slot 13 in Windows Vista–11 ABI.
+    unsafe {
+        let vtbl = *(pc_raw as *const *const usize);
+        let set_default: SetDefaultEndpointFn = std::mem::transmute(*vtbl.add(13));
+        for role in [eConsole, eMultimedia, eCommunications] {
+            if set_default(pc_raw, PCWSTR(id_w.as_ptr()), role).is_ok() {
+                any_ok = true;
+            }
+        }
+        // Release our queried `IPolicyConfig` reference.
+        let _owned = IUnknown::from_raw(pc_raw);
+    }
+    any_ok
+}
+
+fn pwstr_to_string_and_free(pwstr: PWSTR) -> String {
+    if pwstr.0.is_null() {
+        return String::new();
+    }
+    unsafe {
+        let mut len = 0usize;
+        while *pwstr.0.add(len) != 0 && len < 260 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(pwstr.0, len));
+        CoTaskMemFree(Some(pwstr.0.cast()));
+        s
+    }
+}
+
+fn enumerate_app_sessions(enumerator: &IMMDeviceEnumerator) -> Vec<AppAudioSession> {
+    let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
+        return Vec::new();
+    };
+    let Some(mgr) = activate_com_interface::<IAudioSessionManager2>(&device) else {
+        return Vec::new();
+    };
+    let Ok(sess_enum): Result<IAudioSessionEnumerator, _> =
+        (unsafe { mgr.GetSessionEnumerator() })
+    else {
+        return Vec::new();
+    };
+    let count = unsafe { sess_enum.GetCount() }.unwrap_or(0).max(0);
+    let mut out = Vec::new();
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for i in 0..count {
+        let Ok(ctrl) = (unsafe { sess_enum.GetSession(i) }) else {
+            continue;
+        };
+        let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        if unsafe { ctrl2.IsSystemSoundsSession() }.is_ok() {
+            continue;
+        }
+        let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
+        let id = unsafe { ctrl2.GetSessionInstanceIdentifier() }
+            .map(pwstr_to_string_and_free)
+            .unwrap_or_else(|_| format!("pid:{pid}"));
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        let display = unsafe { ctrl2.GetDisplayName() }
+            .map(pwstr_to_string_and_free)
+            .unwrap_or_default();
+        let name = if !display.trim().is_empty() && !display.starts_with('@') {
+            display.trim().to_string()
+        } else {
+            process_friendly_name(pid).unwrap_or_else(|| format!("App {pid}"))
+        };
+        let Ok(simple) = ctrl.cast::<ISimpleAudioVolume>() else {
+            continue;
+        };
+        let volume = unsafe { simple.GetMasterVolume() }
+            .map(clamp_volume_scalar)
+            .unwrap_or(1.0);
+        let muted = unsafe { simple.GetMute() }
+            .map(|m| m.as_bool())
+            .unwrap_or(false);
+
+        out.push(AppAudioSession {
+            id,
+            name,
+            volume,
+            muted,
+        });
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+fn mutate_app_session<F>(enumerator: &IMMDeviceEnumerator, target_id: &str, f: F) -> bool
+where
+    F: FnOnce(&ISimpleAudioVolume) -> bool,
+{
+    let Ok(device) = (unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }) else {
+        return false;
+    };
+    let Some(mgr) = activate_com_interface::<IAudioSessionManager2>(&device) else {
+        return false;
+    };
+    let Ok(sess_enum) = (unsafe { mgr.GetSessionEnumerator() }) else {
+        return false;
+    };
+    let count = unsafe { sess_enum.GetCount() }.unwrap_or(0).max(0);
+    for i in 0..count {
+        let Ok(ctrl) = (unsafe { sess_enum.GetSession(i) }) else {
+            continue;
+        };
+        let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else {
+            continue;
+        };
+        let pid = unsafe { ctrl2.GetProcessId() }.unwrap_or(0);
+        let id = unsafe { ctrl2.GetSessionInstanceIdentifier() }
+            .map(pwstr_to_string_and_free)
+            .unwrap_or_else(|_| format!("pid:{pid}"));
+        if id == target_id
+            && let Ok(simple) = ctrl.cast::<ISimpleAudioVolume>()
+        {
+            return f(&simple);
+        }
+    }
+    false
 }
 
 fn bind_default_endpoint(
@@ -511,6 +729,22 @@ impl AudioMonitor {
         push_cmd(&self.shared, AudioCmd::ToggleMute);
     }
 
+    pub fn set_default_device(&self, device_id: String) {
+        push_cmd(&self.shared, AudioCmd::SetDefaultDevice(device_id));
+    }
+
+    pub fn refresh_sessions(&self) {
+        push_cmd(&self.shared, AudioCmd::RefreshSessions);
+    }
+
+    pub fn set_app_volume(&self, id: String, volume: f32) {
+        push_cmd(&self.shared, AudioCmd::SetAppVolume(id, clamp_volume_scalar(volume)));
+    }
+
+    pub fn toggle_app_mute(&self, id: String) {
+        push_cmd(&self.shared, AudioCmd::ToggleAppMute(id));
+    }
+
     pub fn shutdown(&mut self) {
         push_cmd(&self.shared, AudioCmd::Shutdown);
         if let Some(handle) = self.thread.take() {
@@ -557,6 +791,7 @@ fn audio_worker(shared: SharedHandle, sink: EventSink) {
         };
         if should_emit {
             sink.emit(AppEvent::AudioUpdated(initial.clone()));
+            sink.emit(AppEvent::AudioDevicesUpdated(enumerate_audio_devices(&enumerator)));
         }
     }
 
@@ -592,8 +827,35 @@ fn audio_worker(shared: SharedHandle, sink: EventSink) {
                     };
                     if should_emit {
                         sink.emit(AppEvent::AudioUpdated(state.clone()));
+                        sink.emit(AppEvent::AudioDevicesUpdated(enumerate_audio_devices(&enumerator)));
+                        sink.emit(AppEvent::AppSessionsUpdated(enumerate_app_sessions(&enumerator)));
                     }
                 }
+            }
+            Some(AudioCmd::SetDefaultDevice(device_id)) => {
+                if set_default_audio_device(&device_id) {
+                    push_cmd(&shared, AudioCmd::Rebind);
+                }
+            }
+            Some(AudioCmd::RefreshSessions) => {
+                sink.emit(AppEvent::AudioDevicesUpdated(enumerate_audio_devices(&enumerator)));
+                sink.emit(AppEvent::AppSessionsUpdated(enumerate_app_sessions(&enumerator)));
+            }
+            Some(AudioCmd::SetAppVolume(id, vol)) => {
+                let clamped = clamp_volume_scalar(vol);
+                let _ = mutate_app_session(&enumerator, &id, |simple| {
+                    unsafe { simple.SetMasterVolume(clamped, &RUST_ISLAND_AUDIO_CTX) }.is_ok()
+                });
+                sink.emit(AppEvent::AppSessionsUpdated(enumerate_app_sessions(&enumerator)));
+            }
+            Some(AudioCmd::ToggleAppMute(id)) => {
+                let _ = mutate_app_session(&enumerator, &id, |simple| {
+                    let cur = unsafe { simple.GetMute() }
+                        .map(|m| m.as_bool())
+                        .unwrap_or(false);
+                    unsafe { simple.SetMute(!cur, &RUST_ISLAND_AUDIO_CTX) }.is_ok()
+                });
+                sink.emit(AppEvent::AppSessionsUpdated(enumerate_app_sessions(&enumerator)));
             }
             Some(AudioCmd::SetVolume(vol)) => {
                 if let Some((ref b, _)) = bound {

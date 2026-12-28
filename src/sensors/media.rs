@@ -23,6 +23,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as SmtcStatus,
 };
 use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
@@ -30,6 +31,12 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+    VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK,
+};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsWindowVisible};
+use windows::core::BOOL;
 
 use crate::model::{AppEvent, ArtworkData, ColorRgba, MediaInfo, PlaybackStatus};
 use crate::sensors::{EventSink, monotonic_ms};
@@ -113,6 +120,7 @@ pub fn normalize_timeline_ticks(start: i64, end: i64, pos: i64) -> (f64, f64) {
 }
 
 /// Extracts a clean display-friendly app label from SMTC `SourceAppUserModelId`.
+/// Covers mpv, VLC, Windows Media Player, Spotify, major browsers, foobar2000, MPC, PotPlayer.
 pub fn clean_app_id(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -121,6 +129,43 @@ pub fn clean_app_id(raw: &str) -> String {
     let lower = trimmed.to_ascii_lowercase();
     if lower.contains("spotify") {
         return "Spotify".to_string();
+    }
+    if lower.contains("mpv") {
+        return "mpv".to_string();
+    }
+    if lower.contains("vlc") {
+        return "VLC".to_string();
+    }
+    if lower.contains("wmplayer")
+        || lower.contains("zunemusic")
+        || lower.contains("mediaplayer")
+        || lower.contains("windows.photos")
+    {
+        return "Media Player".to_string();
+    }
+    if lower.contains("foobar") {
+        return "foobar2000".to_string();
+    }
+    if lower.contains("mpc-hc") || lower.contains("mpc64") {
+        return "MPC-HC".to_string();
+    }
+    if lower.contains("mpc-be") {
+        return "MPC-BE".to_string();
+    }
+    if lower.contains("potplayer") {
+        return "PotPlayer".to_string();
+    }
+    if lower.contains("aimp") {
+        return "AIMP".to_string();
+    }
+    if lower.contains("applemusic") || lower.contains("itunes") {
+        return "Apple Music".to_string();
+    }
+    if lower.contains("brave") {
+        return "Brave".to_string();
+    }
+    if lower.contains("opera") {
+        return "Opera".to_string();
     }
     if lower.contains("chrome") {
         return "Chrome".to_string();
@@ -131,16 +176,189 @@ pub fn clean_app_id(raw: &str) -> String {
     if lower.contains("firefox") {
         return "Firefox".to_string();
     }
-    if lower.contains("vlc") {
-        return "VLC".to_string();
-    }
-    if lower.contains("zune") || lower.contains("mediaplayer") {
-        return "Media Player".to_string();
-    }
     let tail = trimmed.rsplit(['\\', '!']).next().unwrap_or(trimmed);
     tail.trim_end_matches(".exe")
         .trim_end_matches(".EXE")
         .to_string()
+}
+
+/// Pure window-title fallback parser for desktop media players without active SMTC.
+pub fn parse_player_window_title(window_title: &str) -> Option<(&'static str, String)> {
+    let t = window_title.trim();
+    if t.is_empty() {
+        return None;
+    }
+    const SUFFIXES: &[(&str, &str)] = &[
+        (" - VLC media player", "VLC"),
+        (" - mpv", "mpv"),
+        (" - Media Player Classic", "MPC-HC"),
+        (" - MPC-HC", "MPC-HC"),
+        (" - MPC-BE", "MPC-BE"),
+        (" - PotPlayer", "PotPlayer"),
+        (" - Windows Media Player", "Media Player"),
+        (" - foobar2000", "foobar2000"),
+    ];
+    for &(suffix, app) in SUFFIXES {
+        if let Some(stem) = t.strip_suffix(suffix) {
+            let clean = stem.trim();
+            if !clean.is_empty() && clean != "VLC" && clean != "mpv" {
+                return Some((app, clean.to_string()));
+            }
+        }
+    }
+    None
+}
+
+/// Sends a system-wide media transport key via `SendInput` as a universal fallback
+/// for players without SMTC (e.g., VLC, mpv, MPC-HC, PotPlayer).
+fn send_media_key(vk: VIRTUAL_KEY) {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    dwFlags: Default::default(),
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+    // SAFETY: Valid slice of 2 `INPUT` structs with exact struct size.
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Non-blocking single-command JSON IPC write to `\\.\pipe\mpvsocket` (only if pipe exists).
+fn mpv_ipc_command(json_line: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    if !std::path::Path::new(r"\\.\pipe\mpvsocket").exists() {
+        return None;
+    }
+    let mut pipe = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(r"\\.\pipe\mpvsocket")
+        .ok()?;
+    let payload = if json_line.ends_with('\n') {
+        json_line.as_bytes().to_vec()
+    } else {
+        format!("{json_line}\n").into_bytes()
+    };
+    pipe.write_all(&payload).ok()?;
+    let _ = pipe.flush();
+    let mut reply = [0u8; 1024];
+    let read = pipe.read(&mut reply).ok()?;
+    (read > 0).then(|| String::from_utf8_lossy(&reply[..read]).to_string())
+}
+
+fn mpv_query_fallback() -> Option<MediaInfo> {
+    let title_resp = mpv_ipc_command(r#"{"command":["get_property","media-title"]}"#)?;
+    let title = extract_mpv_json_string(&title_resp).unwrap_or_else(|| "mpv".to_string());
+    let paused = mpv_ipc_command(r#"{"command":["get_property","pause"]}"#)
+        .map(|r| r.contains("\"data\":true"))
+        .unwrap_or(false);
+    let pos = mpv_ipc_command(r#"{"command":["get_property","time-pos"]}"#)
+        .and_then(|r| extract_mpv_json_f64(&r))
+        .unwrap_or(0.0);
+    let dur = mpv_ipc_command(r#"{"command":["get_property","duration"]}"#)
+        .and_then(|r| extract_mpv_json_f64(&r))
+        .unwrap_or(0.0);
+    Some(MediaInfo {
+        title,
+        artist: String::new(),
+        album: String::new(),
+        app_id: "mpv".to_string(),
+        status: if paused {
+            PlaybackStatus::Paused
+        } else {
+            PlaybackStatus::Playing
+        },
+        position_secs: pos.max(0.0),
+        duration_secs: dur.max(0.0),
+        timeline_updated_ms: monotonic_ms(),
+        can_play_pause: true,
+        can_next: true,
+        can_prev: true,
+        can_seek: dur > 0.0,
+        ..Default::default()
+    })
+}
+
+fn extract_mpv_json_string(resp: &str) -> Option<String> {
+    let idx = resp.find("\"data\"")?;
+    let rest = resp[idx + 6..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn extract_mpv_json_f64(resp: &str) -> Option<f64> {
+    let idx = resp.find("\"data\"")?;
+    let rest = resp[idx + 6..].trim_start().strip_prefix(':')?.trim_start();
+    let num_end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-'))
+        .unwrap_or(rest.len());
+    rest[..num_end].parse::<f64>().ok()
+}
+
+unsafe extern "system" fn enum_player_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        return BOOL(1);
+    }
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if len <= 0 {
+        return BOOL(1);
+    }
+    let title = String::from_utf16_lossy(&buf[..len as usize]);
+    if let Some((app, clean)) = parse_player_window_title(&title) {
+        unsafe {
+            let out = &mut *(lparam.0 as *mut Option<(String, String)>);
+            *out = Some((app.to_string(), clean));
+        }
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
+/// Scans visible desktop windows for VLC / mpv / WMP / MPC / PotPlayer fallback metadata.
+fn detect_desktop_player_fallback() -> Option<MediaInfo> {
+    if let Some(mpv) = mpv_query_fallback() {
+        return Some(mpv);
+    }
+    let mut found: Option<(String, String)> = None;
+    // SAFETY: `found` lives for the entire synchronous `EnumWindows` call.
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_player_windows_proc),
+            LPARAM(&mut found as *mut _ as isize),
+        );
+    }
+    let (app, title) = found?;
+    Some(MediaInfo {
+        title,
+        artist: String::new(),
+        album: String::new(),
+        app_id: app,
+        status: PlaybackStatus::Paused,
+        can_play_pause: true,
+        can_next: true,
+        can_prev: true,
+        can_seek: false,
+        ..Default::default()
+    })
 }
 
 fn map_playback_status(status: SmtcStatus, has_metadata: bool) -> PlaybackStatus {
@@ -803,6 +1021,10 @@ fn media_worker(shared: SharedHandle, sink: EventSink) {
                     if let Some(ref b) = binding {
                         dispatch_play_pause(&b.session);
                         signal_dirty(&shared, DIRTY_PLAYBACK | DIRTY_TIMELINE);
+                    } else if mpv_ipc_command(r#"{"command":["cycle","pause"]}"#).is_some() {
+                        signal_dirty(&shared, DIRTY_SESSION | DIRTY_PLAYBACK | DIRTY_TIMELINE);
+                    } else {
+                        send_media_key(VK_MEDIA_PLAY_PAUSE);
                     }
                 }
                 MediaCmd::Next => {
@@ -811,6 +1033,10 @@ fn media_worker(shared: SharedHandle, sink: EventSink) {
                     {
                         let _ = op.join();
                         signal_dirty(&shared, DIRTY_MEDIA | DIRTY_PLAYBACK | DIRTY_TIMELINE);
+                    } else if mpv_ipc_command(r#"{"command":["playlist-next"]}"#).is_some() {
+                        signal_dirty(&shared, DIRTY_SESSION | DIRTY_MEDIA | DIRTY_PLAYBACK);
+                    } else {
+                        send_media_key(VK_MEDIA_NEXT_TRACK);
                     }
                 }
                 MediaCmd::Prev => {
@@ -819,6 +1045,10 @@ fn media_worker(shared: SharedHandle, sink: EventSink) {
                     {
                         let _ = op.join();
                         signal_dirty(&shared, DIRTY_MEDIA | DIRTY_PLAYBACK | DIRTY_TIMELINE);
+                    } else if mpv_ipc_command(r#"{"command":["playlist-prev"]}"#).is_some() {
+                        signal_dirty(&shared, DIRTY_SESSION | DIRTY_MEDIA | DIRTY_PLAYBACK);
+                    } else {
+                        send_media_key(VK_MEDIA_PREV_TRACK);
                     }
                 }
                 MediaCmd::Seek(secs) => {
@@ -833,6 +1063,14 @@ fn media_worker(shared: SharedHandle, sink: EventSink) {
                             start_ticks.saturating_add((secs.max(0.0) * TICKS_PER_SEC) as i64);
                         if let Ok(op) = b.session.TryChangePlaybackPositionAsync(target_ticks) {
                             let _ = op.join();
+                            signal_dirty(&shared, DIRTY_TIMELINE);
+                        }
+                    } else {
+                        let cmd_json = format!(
+                            r#"{{"command":["seek",{:.2},"absolute"]}}"#,
+                            secs.max(0.0)
+                        );
+                        if mpv_ipc_command(&cmd_json).is_some() {
                             signal_dirty(&shared, DIRTY_TIMELINE);
                         }
                     }
@@ -893,7 +1131,10 @@ fn media_worker(shared: SharedHandle, sink: EventSink) {
                     combined_dirty |= DIRTY_MEDIA | DIRTY_PLAYBACK | DIRTY_TIMELINE;
                 }
                 Ok(None) => {
-                    if last_info.has_media() || last_info.status != PlaybackStatus::Closed {
+                    if let Some(fallback) = detect_desktop_player_fallback() {
+                        last_info = fallback.clone();
+                        sink.emit(AppEvent::MediaUpdated(fallback));
+                    } else if last_info.has_media() || last_info.status != PlaybackStatus::Closed {
                         last_info = MediaInfo::default();
                         last_track_key.clear();
                         sink.emit(AppEvent::MediaUpdated(MediaInfo::default()));
@@ -981,8 +1222,32 @@ mod tests {
         assert_eq!(clean_app_id("Chrome._crx_abc"), "Chrome");
         assert_eq!(clean_app_id("Microsoft.MSEdge"), "Edge");
         assert_eq!(clean_app_id("VideoLAN.VLC"), "VLC");
-        assert_eq!(clean_app_id("C:\\Apps\\FooBar.exe"), "FooBar");
+        assert_eq!(clean_app_id("mpv.exe"), "mpv");
+        assert_eq!(clean_app_id("wmplayer.exe"), "Media Player");
+        assert_eq!(clean_app_id("Microsoft.ZuneMusic"), "Media Player");
+        assert_eq!(clean_app_id("foobar2000.exe"), "foobar2000");
+        assert_eq!(clean_app_id("mpc-hc64.exe"), "MPC-HC");
+        assert_eq!(clean_app_id("PotPlayerMini64.exe"), "PotPlayer");
+        assert_eq!(clean_app_id("C:\\Apps\\CustomPlayer.exe"), "CustomPlayer");
         assert_eq!(clean_app_id(""), "");
+    }
+
+    #[test]
+    fn parse_desktop_player_window_titles() {
+        assert_eq!(
+            parse_player_window_title("Big Buck Bunny.mkv - VLC media player"),
+            Some(("VLC", "Big Buck Bunny.mkv".to_string()))
+        );
+        assert_eq!(
+            parse_player_window_title("Episode 01.mp4 - mpv"),
+            Some(("mpv", "Episode 01.mp4".to_string()))
+        );
+        assert_eq!(
+            parse_player_window_title("Concert.flac - foobar2000"),
+            Some(("foobar2000", "Concert.flac".to_string()))
+        );
+        assert_eq!(parse_player_window_title("Visual Studio Code"), None);
+        assert_eq!(parse_player_window_title("VLC - VLC media player"), None);
     }
 
     #[test]

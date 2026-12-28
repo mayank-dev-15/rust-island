@@ -49,7 +49,8 @@ const SS_RIGHT: u32 = 2;
 use windows::core::{PCWSTR, w};
 
 use crate::config::{
-    self, AnchorHorizontal, Config, FpsCap, GlassPreset, MonitorTarget, PillStyle,
+    self, AnchorHorizontal, AnimationStyle, BorderStyle, CompactStyle, Config, CornerStyle,
+    EqStyle, FpsCap, GlassPreset, MonitorTarget, PillStyle,
 };
 use crate::model::{AppEvent, ColorRgba, MonitorInfo};
 use crate::sensors::EventSink;
@@ -59,14 +60,14 @@ use crate::ui::helpers::{
     format_hex_rgb, hwnd_from_raw, parse_hex_color, to_wide,
 };
 use crate::ui::startup;
-use crate::ui::tray::open_config_file;
+use crate::ui::tray::{open_config_file, open_skins_dir};
 
 const SETTINGS_CLASS_NAME: PCWSTR = w!("RustIslandSettingsWindow");
 static REGISTER_ONCE: Once = Once::new();
 
 // Logical window size (scaled by monitor DPI)
-const WIN_W: i32 = 590;
-const WIN_H: i32 = 588;
+const WIN_W: i32 = 620;
+const WIN_H: i32 = 688;
 
 // ---------------------------------------------------------------------------
 // Control IDs
@@ -103,6 +104,15 @@ const IDC_SWATCH_RIM: u16 = 316;
 const IDC_EDIT_RIM: u16 = 317;
 const IDC_PICK_RIM: u16 = 318;
 const IDC_CHK_ACRYLIC: u16 = 319;
+const IDC_CMB_CORNER: u16 = 320;
+const IDC_CMB_BORDER: u16 = 321;
+const IDC_SL_IDLE_OPACITY: u16 = 322;
+const IDC_SL_TEX_GRAIN: u16 = 323;
+const IDC_CHK_ACCENT_ARTWORK: u16 = 324;
+const IDC_BTN_EXPORT_SKIN: u16 = 325;
+const IDC_BTN_SKINS_DIR: u16 = 326;
+const IDC_CMB_EQ_STYLE: u16 = 327;
+const IDC_CHK_BREATHING: u16 = 328;
 
 // Tab 1 — Layout
 const IDC_CMB_STYLE: u16 = 400;
@@ -116,6 +126,7 @@ const IDC_SL_EXPANDED_H: u16 = 407;
 const IDC_SL_RADIUS: u16 = 408;
 const IDC_SL_OFFSET_X: u16 = 409;
 const IDC_SL_OFFSET_Y: u16 = 410;
+const IDC_CMB_COMPACT: u16 = 411;
 
 // Tab 2 — Physics
 const IDC_FEEL_SNAPPY: u16 = 500;
@@ -133,6 +144,7 @@ const IDC_CHK_REDUCE_MOTION: u16 = 511;
 const IDC_CHK_ALWAYS_TOP: u16 = 512;
 const IDC_CHK_CLICK_THROUGH: u16 = 513;
 const IDC_CHK_FS_HIDE: u16 = 514;
+const IDC_CMB_ANIM_STYLE: u16 = 515;
 
 // Tab 3 — Modules & Behavior
 const IDC_CHK_MOD_MEDIA: u16 = 600;
@@ -143,8 +155,19 @@ const IDC_CHK_MOD_NOTIF: u16 = 604;
 const IDC_CHK_MOD_TIMER: u16 = 605;
 const IDC_CHK_MOD_CLIP: u16 = 606;
 const IDC_CHK_MOD_LAUNCH: u16 = 607;
+const IDC_CHK_MOD_PRIVACY: u16 = 630;
+const IDC_CHK_MOD_BT: u16 = 631;
+const IDC_CHK_MOD_AUDIO_SW: u16 = 632;
+const IDC_CHK_MOD_APP_MIX: u16 = 633;
+const IDC_CHK_MOD_SHELF: u16 = 634;
+const IDC_CHK_MOD_UTILS: u16 = 635;
+const IDC_CHK_MOD_LYRICS: u16 = 636;
+const IDC_CHK_MOD_POMODORO: u16 = 637;
+const IDC_CHK_MOD_SCRATCH: u16 = 638;
+const IDC_CHK_MOD_OCR: u16 = 639;
 const IDC_CHK_SHOW_CLOCK: u16 = 610;
 const IDC_CHK_CLOCK_24H: u16 = 611;
+const IDC_CHK_SHOW_SECONDS: u16 = 616;
 const IDC_CHK_EXP_HOVER: u16 = 612;
 const IDC_CHK_EXP_MEDIA: u16 = 613;
 const IDC_CHK_EXP_VOL: u16 = 614;
@@ -557,14 +580,17 @@ impl SettingsState {
 
     fn build_tab_appearance(&mut self, hwnd: HWND, x: i32, y0: i32, w: i32) {
         let mut y = y0;
-        let row_h = self.px(29);
-        let lbl_w = self.px(138);
-        let val_w = self.px(56);
+        let lbl_w = self.px(116);
+        let val_w = self.px(54);
         let sl_w = w - lbl_w - val_w - self.px(12);
 
-        // Glass preset dropdown
-        self.reg(0, self.make_static(hwnd, 0, "Glass Preset", x, y + self.px(4), lbl_w, self.px(20), false, self.font_body));
-        let cmb = self.make_combo(hwnd, IDC_CMB_PRESET, x + lbl_w, y, sl_w + val_w + self.px(6), self.px(180));
+        // Skin / preset dropdown + Export Skin + Skins Folder buttons
+        let exp_w = self.px(92);
+        let dir_w = self.px(74);
+        let gap = self.px(8);
+        let cmb_w = w - lbl_w - exp_w - dir_w - gap * 2;
+        self.reg(0, self.make_static(hwnd, 0, "Theme / Skin", x, y + self.px(4), lbl_w, self.px(20), false, self.font_body));
+        let cmb = self.make_combo(hwnd, IDC_CMB_PRESET, x + lbl_w, y, cmb_w, self.px(260));
         unsafe {
             for &p in GlassPreset::ALL {
                 let s = to_wide(p.label());
@@ -572,18 +598,51 @@ impl SettingsState {
             }
         }
         self.reg(0, cmb);
-        y += self.px(36);
+        let exp_btn = self.make_owner_btn(hwnd, IDC_BTN_EXPORT_SKIN, "Export Skin", x + lbl_w + cmb_w + gap, y, exp_w, self.px(24));
+        self.reg(0, exp_btn);
+        let dir_btn = self.make_owner_btn(hwnd, IDC_BTN_SKINS_DIR, "Skins Dir", x + lbl_w + cmb_w + gap + exp_w + gap, y, dir_w, self.px(24));
+        self.reg(0, dir_btn);
+        y += self.px(32);
+
+        // Corner Style & Border Style side-by-side
+        let half_w = (w - self.px(16)) / 2;
+        let mini_lbl = self.px(84);
+        let mini_cmb = half_w - mini_lbl;
+        self.reg(0, self.make_static(hwnd, 0, "Corner Style", x, y + self.px(4), mini_lbl, self.px(20), false, self.font_body));
+        let cmb_corner = self.make_combo(hwnd, IDC_CMB_CORNER, x + mini_lbl, y, mini_cmb, self.px(140));
+        unsafe {
+            for &cs in CornerStyle::ALL {
+                let s = to_wide(cs.label());
+                SendMessageW(cmb_corner, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(s.as_ptr() as isize)));
+            }
+        }
+        self.reg(0, cmb_corner);
+
+        let rx = x + half_w + self.px(16);
+        self.reg(0, self.make_static(hwnd, 0, "Border Style", rx, y + self.px(4), mini_lbl, self.px(20), false, self.font_body));
+        let cmb_border = self.make_combo(hwnd, IDC_CMB_BORDER, rx + mini_lbl, y, mini_cmb, self.px(140));
+        unsafe {
+            for &bs in BorderStyle::ALL {
+                let s = to_wide(bs.label());
+                SendMessageW(cmb_border, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(s.as_ptr() as isize)));
+            }
+        }
+        self.reg(0, cmb_border);
+        y += self.px(32);
 
         let sliders = [
             (IDC_SL_OPACITY, "Glass Opacity", 15, 100),
+            (IDC_SL_IDLE_OPACITY, "Idle Opacity", 20, 100),
             (IDC_SL_BLUR, "Blur / Frost", 0, 100),
             (IDC_SL_PATINA, "Rust Patina", 0, 100),
             (IDC_SL_FRESNEL, "Fresnel Rim", 0, 100),
             (IDC_SL_CAUSTIC, "Caustic Sheen", 0, 100),
             (IDC_SL_BLEED, "Album Art Bleed", 0, 100),
+            (IDC_SL_TEX_GRAIN, "Texture Grain", 0, 100),
             (IDC_SL_GRAIN, "Film Grain", 0, 250),
             (IDC_SL_SHADOW, "Drop Shadow", 0, 100),
         ];
+        let row_h = self.px(24);
         for (id, label, min, max) in sliders {
             self.add_slider_row(hwnd, 0, id, label, x, y, lbl_w, sl_w, val_w, min, max);
             y += row_h;
@@ -599,16 +658,31 @@ impl SettingsState {
             self.reg(0, self.make_static(hwnd, 0, label, x, y + self.px(4), lbl_w, self.px(20), false, self.font_body));
             let sw = self.make_owner_btn(hwnd, sw_id, "", x + lbl_w, y + self.px(1), self.px(36), self.px(22));
             self.reg(0, sw);
-            let ed = self.make_edit(hwnd, ed_id, x + lbl_w + self.px(44), y, self.px(92), self.px(24));
+            let ed = self.make_edit(hwnd, ed_id, x + lbl_w + self.px(44), y, self.px(92), self.px(23));
             self.reg(0, ed);
-            let pk = self.make_owner_btn(hwnd, pk_id, "Choose…", x + lbl_w + self.px(144), y, self.px(78), self.px(24));
+            let pk = self.make_owner_btn(hwnd, pk_id, "Choose…", x + lbl_w + self.px(144), y, self.px(78), self.px(23));
             self.reg(0, pk);
-            y += self.px(31);
+            y += self.px(28);
         }
 
-        y += self.px(4);
-        let chk = self.make_owner_btn(hwnd, IDC_CHK_ACRYLIC, "Enable Windows System Acrylic Backdrop", x, y, w, self.px(24));
-        self.reg(0, chk);
+        y += self.px(6);
+        self.reg(0, self.make_static(hwnd, 0, "EQ Style", x, y + self.px(4), mini_lbl, self.px(20), false, self.font_body));
+        let cmb_eq = self.make_combo(hwnd, IDC_CMB_EQ_STYLE, x + mini_lbl, y, mini_cmb, self.px(140));
+        unsafe {
+            for &es in EqStyle::ALL {
+                let s = to_wide(es.label());
+                SendMessageW(cmb_eq, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(s.as_ptr() as isize)));
+            }
+        }
+        self.reg(0, cmb_eq);
+        let chk_breath = self.make_owner_btn(hwnd, IDC_CHK_BREATHING, "Ambient Breathing Glow", rx, y, half_w, self.px(24));
+        self.reg(0, chk_breath);
+        y += self.px(32);
+
+        let chk_acrylic = self.make_owner_btn(hwnd, IDC_CHK_ACRYLIC, "System Acrylic Backdrop", x, y, half_w, self.px(24));
+        self.reg(0, chk_acrylic);
+        let chk_art = self.make_owner_btn(hwnd, IDC_CHK_ACCENT_ARTWORK, "Accent from Album Art", rx, y, half_w, self.px(24));
+        self.reg(0, chk_art);
     }
 
     fn build_tab_layout(&mut self, hwnd: HWND, x: i32, y0: i32, w: i32) {
@@ -630,6 +704,18 @@ impl SettingsState {
         self.reg(1, cmb_style);
         y += self.px(34);
 
+        // Compact style
+        self.reg(1, self.make_static(hwnd, 0, "Compact Style", x, y + self.px(4), lbl_w, self.px(20), false, self.font_body));
+        let cmb_compact = self.make_combo(hwnd, IDC_CMB_COMPACT, x + lbl_w, y, ctrl_w, self.px(150));
+        unsafe {
+            for &cs in CompactStyle::ALL {
+                let ws = to_wide(cs.label());
+                SendMessageW(cmb_compact, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(ws.as_ptr() as isize)));
+            }
+        }
+        self.reg(1, cmb_compact);
+        y += self.px(34);
+
         // Monitor selector
         self.reg(1, self.make_static(hwnd, 0, "Target Monitor", x, y + self.px(4), lbl_w, self.px(20), false, self.font_body));
         let cmb_mon = self.make_combo(hwnd, IDC_CMB_MONITOR, x + lbl_w, y, ctrl_w, self.px(180));
@@ -648,6 +734,18 @@ impl SettingsState {
         }
         self.reg(1, cmb_anc);
         y += self.px(38);
+
+        // Animation style selector
+        self.reg(2, self.make_static(hwnd, 0, "Animation Style", x, y + self.px(4), lbl_w, self.px(20), false, self.font_body));
+        let cmb_anim = self.make_combo(hwnd, IDC_CMB_ANIM_STYLE, x + lbl_w, y, sl_w + val_w + self.px(6), self.px(160));
+        unsafe {
+            for &ast in AnimationStyle::ALL {
+                let ws = to_wide(ast.label());
+                SendMessageW(cmb_anim, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(ws.as_ptr() as isize)));
+            }
+        }
+        self.reg(2, cmb_anim);
+        y += self.px(36);
 
         let sliders = [
             (IDC_SL_SCALE, "Global Scale", 75, 200),
@@ -689,6 +787,18 @@ impl SettingsState {
             self.reg(2, b);
         }
         y += self.px(38);
+
+        // Animation style selector
+        self.reg(2, self.make_static(hwnd, 0, "Animation Style", x, y + self.px(4), lbl_w, self.px(20), false, self.font_body));
+        let cmb_anim = self.make_combo(hwnd, IDC_CMB_ANIM_STYLE, x + lbl_w, y, sl_w + val_w + self.px(6), self.px(160));
+        unsafe {
+            for &ast in AnimationStyle::ALL {
+                let ws = to_wide(ast.label());
+                SendMessageW(cmb_anim, CB_ADDSTRING, Some(WPARAM(0)), Some(LPARAM(ws.as_ptr() as isize)));
+            }
+        }
+        self.reg(2, cmb_anim);
+        y += self.px(36);
 
         let sliders = [
             (IDC_SL_STIFFNESS, "Spring Stiffness", 60, 1200),
@@ -749,43 +859,55 @@ impl SettingsState {
 
     fn build_tab_modules(&mut self, hwnd: HWND, x: i32, y0: i32, w: i32) {
         let mut y = y0;
-        let col_w = (w - self.px(16)) / 2;
+        let col2_w = (w - self.px(16)) / 2;
+        let col3_w = (w - self.px(24)) / 3;
 
         self.reg(3, self.make_static(hwnd, 0, "Enabled Modules", x, y, w, self.px(20), false, self.font_bold));
-        y += self.px(24);
+        y += self.px(22);
         for (idx, (id, label)) in [
-            (IDC_CHK_MOD_MEDIA, "Media Playback (SMTC)"),
-            (IDC_CHK_MOD_AUDIO, "Audio & Quick Controls"),
+            (IDC_CHK_MOD_MEDIA, "Media (SMTC)"),
+            (IDC_CHK_MOD_AUDIO, "Audio Controls"),
             (IDC_CHK_MOD_TELEMETRY, "System Telemetry"),
             (IDC_CHK_MOD_POWER, "Power & Battery"),
-            (IDC_CHK_MOD_NOTIF, "Notifications & HUD"),
+            (IDC_CHK_MOD_NOTIF, "Notifications"),
             (IDC_CHK_MOD_TIMER, "Timer / Stopwatch"),
             (IDC_CHK_MOD_CLIP, "Clipboard History"),
             (IDC_CHK_MOD_LAUNCH, "Quick Launcher"),
+            (IDC_CHK_MOD_PRIVACY, "Privacy Dots"),
+            (IDC_CHK_MOD_BT, "Bluetooth Battery"),
+            (IDC_CHK_MOD_AUDIO_SW, "Output Switcher"),
+            (IDC_CHK_MOD_APP_MIX, "Per-App Mixer"),
+            (IDC_CHK_MOD_SHELF, "File Shelf"),
+            (IDC_CHK_MOD_UTILS, "Quick Utilities"),
+            (IDC_CHK_MOD_LYRICS, "Synced Lyrics"),
+            (IDC_CHK_MOD_POMODORO, "Pomodoro Cycles"),
+            (IDC_CHK_MOD_SCRATCH, "Scratchpad Notes"),
+            (IDC_CHK_MOD_OCR, "Region OCR"),
         ]
         .iter()
         .enumerate()
         {
-            let col = (idx % 2) as i32;
-            let row = (idx / 2) as i32;
+            let col = (idx % 3) as i32;
+            let row = (idx / 3) as i32;
             let chk = self.make_owner_btn(
                 hwnd,
                 *id,
                 label,
-                x + col * (col_w + self.px(16)),
-                y + row * self.px(27),
-                col_w,
-                self.px(23),
+                x + col * (col3_w + self.px(12)),
+                y + row * self.px(24),
+                col3_w,
+                self.px(22),
             );
             self.reg(3, chk);
         }
-        y += 4 * self.px(27) + self.px(12);
+        y += 6 * self.px(24) + self.px(12);
 
         self.reg(3, self.make_static(hwnd, 0, "Behavior & Startup", x, y, w, self.px(20), false, self.font_bold));
-        y += self.px(24);
+        y += self.px(22);
         for (idx, (id, label)) in [
             (IDC_CHK_SHOW_CLOCK, "Show Clock When Idle"),
             (IDC_CHK_CLOCK_24H, "24-Hour Clock Format"),
+            (IDC_CHK_SHOW_SECONDS, "Show Seconds in Clock"),
             (IDC_CHK_EXP_HOVER, "Expand on Hover"),
             (IDC_CHK_EXP_MEDIA, "Expand on Track Change"),
             (IDC_CHK_EXP_VOL, "Show HUD on Volume Change"),
@@ -800,14 +922,14 @@ impl SettingsState {
                 hwnd,
                 *id,
                 label,
-                x + col * (col_w + self.px(16)),
-                y + row * self.px(27),
-                col_w,
-                self.px(23),
+                x + col * (col2_w + self.px(16)),
+                y + row * self.px(24),
+                col2_w,
+                self.px(22),
             );
             self.reg(3, chk);
         }
-        y += 3 * self.px(27) + self.px(14);
+        y += 4 * self.px(24) + self.px(12);
 
         let lbl_w = self.px(152);
         let val_w = self.px(66);
@@ -910,14 +1032,31 @@ impl SettingsState {
             .position(|&p| p == c.material.preset)
             .unwrap_or(0);
         set_combo_sel(hwnd, IDC_CMB_PRESET, preset_idx);
+        let corner_idx = CornerStyle::ALL
+            .iter()
+            .position(|&cs| cs == c.material.corner_style)
+            .unwrap_or(0);
+        set_combo_sel(hwnd, IDC_CMB_CORNER, corner_idx);
+        let border_idx = BorderStyle::ALL
+            .iter()
+            .position(|&bs| bs == c.material.border_style)
+            .unwrap_or(0);
+        set_combo_sel(hwnd, IDC_CMB_BORDER, border_idx);
+        let eq_idx = EqStyle::ALL
+            .iter()
+            .position(|&es| es == c.material.eq_style)
+            .unwrap_or(0);
+        set_combo_sel(hwnd, IDC_CMB_EQ_STYLE, eq_idx);
 
         // Appearance sliders
         set_slider(hwnd, IDC_SL_OPACITY, (c.material.opacity * 100.0).round() as i32);
+        set_slider(hwnd, IDC_SL_IDLE_OPACITY, (c.material.idle_opacity * 100.0).round() as i32);
         set_slider(hwnd, IDC_SL_BLUR, (c.material.blur_strength * 100.0).round() as i32);
         set_slider(hwnd, IDC_SL_PATINA, (c.material.rust_patina * 100.0).round() as i32);
         set_slider(hwnd, IDC_SL_FRESNEL, (c.material.fresnel_strength * 100.0).round() as i32);
         set_slider(hwnd, IDC_SL_CAUSTIC, (c.material.caustic_intensity * 100.0).round() as i32);
         set_slider(hwnd, IDC_SL_BLEED, (c.material.album_art_bleed * 100.0).round() as i32);
+        set_slider(hwnd, IDC_SL_TEX_GRAIN, (c.material.texture_grain * 100.0).round() as i32);
         set_slider(hwnd, IDC_SL_GRAIN, (c.material.noise_grain * 1000.0).round() as i32);
         set_slider(hwnd, IDC_SL_SHADOW, (c.material.shadow_strength * 100.0).round() as i32);
 
@@ -941,6 +1080,11 @@ impl SettingsState {
                 PillStyle::NotchAttached => 1,
             },
         );
+        let compact_idx = CompactStyle::ALL
+            .iter()
+            .position(|&cs| cs == c.layout.compact_style)
+            .unwrap_or(0);
+        set_combo_sel(hwnd, IDC_CMB_COMPACT, compact_idx);
         let mon_sel = match c.layout.monitor {
             MonitorTarget::Primary => 0,
             MonitorTarget::Cursor => 1,
@@ -966,6 +1110,11 @@ impl SettingsState {
         set_slider(hwnd, IDC_SL_OFFSET_Y, c.layout.offset_y.round() as i32);
 
         // Physics
+        let anim_idx = AnimationStyle::ALL
+            .iter()
+            .position(|&ast| ast == c.physics.animation_style)
+            .unwrap_or(0);
+        set_combo_sel(hwnd, IDC_CMB_ANIM_STYLE, anim_idx);
         set_slider(hwnd, IDC_SL_STIFFNESS, c.physics.stiffness.round() as i32);
         set_slider(hwnd, IDC_SL_DAMPING, (c.physics.damping_ratio * 100.0).round() as i32);
         set_slider(hwnd, IDC_SL_MASS, (c.physics.mass * 100.0).round() as i32);
@@ -998,11 +1147,13 @@ impl SettingsState {
     fn refresh_readouts(&self, hwnd: HWND) {
         let c = &self.working_cfg;
         set_text(hwnd, IDC_SL_OPACITY + VAL_ID_OFFSET, &format!("{}%", (c.material.opacity * 100.0).round() as i32));
+        set_text(hwnd, IDC_SL_IDLE_OPACITY + VAL_ID_OFFSET, &format!("{}%", (c.material.idle_opacity * 100.0).round() as i32));
         set_text(hwnd, IDC_SL_BLUR + VAL_ID_OFFSET, &format!("{}%", (c.material.blur_strength * 100.0).round() as i32));
         set_text(hwnd, IDC_SL_PATINA + VAL_ID_OFFSET, &format!("{}%", (c.material.rust_patina * 100.0).round() as i32));
         set_text(hwnd, IDC_SL_FRESNEL + VAL_ID_OFFSET, &format!("{}%", (c.material.fresnel_strength * 100.0).round() as i32));
         set_text(hwnd, IDC_SL_CAUSTIC + VAL_ID_OFFSET, &format!("{}%", (c.material.caustic_intensity * 100.0).round() as i32));
         set_text(hwnd, IDC_SL_BLEED + VAL_ID_OFFSET, &format!("{}%", (c.material.album_art_bleed * 100.0).round() as i32));
+        set_text(hwnd, IDC_SL_TEX_GRAIN + VAL_ID_OFFSET, &format!("{}%", (c.material.texture_grain * 100.0).round() as i32));
         set_text(hwnd, IDC_SL_GRAIN + VAL_ID_OFFSET, &format!("{:.1}%", c.material.noise_grain * 100.0));
         set_text(hwnd, IDC_SL_SHADOW + VAL_ID_OFFSET, &format!("{}%", (c.material.shadow_strength * 100.0).round() as i32));
 
@@ -1032,6 +1183,8 @@ impl SettingsState {
         let c = &self.working_cfg;
         Some(match id {
             IDC_CHK_ACRYLIC => c.material.use_system_acrylic,
+            IDC_CHK_BREATHING => c.material.ambient_breathing,
+            IDC_CHK_ACCENT_ARTWORK => c.material.accent_from_artwork,
             IDC_CHK_REDUCE_MOTION => c.physics.reduce_motion,
             IDC_CHK_ALWAYS_TOP => c.behavior.always_on_top,
             IDC_CHK_CLICK_THROUGH => c.behavior.click_through_when_idle,
@@ -1044,8 +1197,19 @@ impl SettingsState {
             IDC_CHK_MOD_TIMER => c.modules.timer,
             IDC_CHK_MOD_CLIP => c.modules.clipboard,
             IDC_CHK_MOD_LAUNCH => c.modules.launcher,
+            IDC_CHK_MOD_PRIVACY => c.modules.privacy_dots,
+            IDC_CHK_MOD_BT => c.modules.bluetooth_battery,
+            IDC_CHK_MOD_AUDIO_SW => c.modules.audio_switcher,
+            IDC_CHK_MOD_APP_MIX => c.modules.app_mixer,
+            IDC_CHK_MOD_SHELF => c.modules.file_shelf,
+            IDC_CHK_MOD_UTILS => c.modules.quick_utils,
+            IDC_CHK_MOD_LYRICS => c.modules.lyrics,
+            IDC_CHK_MOD_POMODORO => c.modules.pomodoro,
+            IDC_CHK_MOD_SCRATCH => c.modules.scratchpad,
+            IDC_CHK_MOD_OCR => c.modules.ocr,
             IDC_CHK_SHOW_CLOCK => c.behavior.show_clock_when_idle,
             IDC_CHK_CLOCK_24H => c.behavior.clock_24h,
+            IDC_CHK_SHOW_SECONDS => c.behavior.show_seconds,
             IDC_CHK_EXP_HOVER => c.behavior.expand_on_hover,
             IDC_CHK_EXP_MEDIA => c.behavior.expand_on_media_change,
             IDC_CHK_EXP_VOL => c.behavior.expand_on_volume_change,
@@ -1057,6 +1221,8 @@ impl SettingsState {
     fn invalidate_all_checkboxes(&self, hwnd: HWND) {
         for id in [
             IDC_CHK_ACRYLIC,
+            IDC_CHK_BREATHING,
+            IDC_CHK_ACCENT_ARTWORK,
             IDC_CHK_REDUCE_MOTION,
             IDC_CHK_ALWAYS_TOP,
             IDC_CHK_CLICK_THROUGH,
@@ -1069,8 +1235,19 @@ impl SettingsState {
             IDC_CHK_MOD_TIMER,
             IDC_CHK_MOD_CLIP,
             IDC_CHK_MOD_LAUNCH,
+            IDC_CHK_MOD_PRIVACY,
+            IDC_CHK_MOD_BT,
+            IDC_CHK_MOD_AUDIO_SW,
+            IDC_CHK_MOD_APP_MIX,
+            IDC_CHK_MOD_SHELF,
+            IDC_CHK_MOD_UTILS,
+            IDC_CHK_MOD_LYRICS,
+            IDC_CHK_MOD_POMODORO,
+            IDC_CHK_MOD_SCRATCH,
+            IDC_CHK_MOD_OCR,
             IDC_CHK_SHOW_CLOCK,
             IDC_CHK_CLOCK_24H,
+            IDC_CHK_SHOW_SECONDS,
             IDC_CHK_EXP_HOVER,
             IDC_CHK_EXP_MEDIA,
             IDC_CHK_EXP_VOL,
@@ -1114,11 +1291,13 @@ impl SettingsState {
         let mut touched = true;
         match id {
             IDC_SL_OPACITY => c.material.opacity = pos as f32 / 100.0,
+            IDC_SL_IDLE_OPACITY => c.material.idle_opacity = pos as f32 / 100.0,
             IDC_SL_BLUR => c.material.blur_strength = pos as f32 / 100.0,
             IDC_SL_PATINA => c.material.rust_patina = pos as f32 / 100.0,
             IDC_SL_FRESNEL => c.material.fresnel_strength = pos as f32 / 100.0,
             IDC_SL_CAUSTIC => c.material.caustic_intensity = pos as f32 / 100.0,
             IDC_SL_BLEED => c.material.album_art_bleed = pos as f32 / 100.0,
+            IDC_SL_TEX_GRAIN => c.material.texture_grain = pos as f32 / 100.0,
             IDC_SL_GRAIN => c.material.noise_grain = pos as f32 / 1000.0,
             IDC_SL_SHADOW => c.material.shadow_strength = pos as f32 / 100.0,
 
@@ -1200,6 +1379,31 @@ impl SettingsState {
                         self.emit_preview(hwnd);
                     }
                 }
+                IDC_CMB_CORNER => {
+                    if let Some(&cs) = CornerStyle::ALL.get(sel) {
+                        self.working_cfg.material.corner_style = cs;
+                        self.emit_preview(hwnd);
+                    }
+                }
+                IDC_CMB_BORDER => {
+                    if let Some(&bs) = BorderStyle::ALL.get(sel) {
+                        self.working_cfg.material.border_style = bs;
+                        self.emit_preview(hwnd);
+                    }
+                }
+                IDC_CMB_EQ_STYLE => {
+                    if let Some(&es) = EqStyle::ALL.get(sel) {
+                        self.working_cfg.material.eq_style = es;
+                        self.emit_preview(hwnd);
+                    }
+                }
+                IDC_CMB_ANIM_STYLE => {
+                    if let Some(&ast) = AnimationStyle::ALL.get(sel) {
+                        ast.apply_to(&mut self.working_cfg.physics);
+                        self.populate_controls(hwnd);
+                        self.emit_preview(hwnd);
+                    }
+                }
                 IDC_CMB_STYLE => {
                     self.working_cfg.layout.style = if sel == 1 {
                         PillStyle::NotchAttached
@@ -1207,6 +1411,12 @@ impl SettingsState {
                         PillStyle::FloatingPill
                     };
                     self.emit_preview(hwnd);
+                }
+                IDC_CMB_COMPACT => {
+                    if let Some(&cs) = CompactStyle::ALL.get(sel) {
+                        self.working_cfg.layout.compact_style = cs;
+                        self.emit_preview(hwnd);
+                    }
                 }
                 IDC_CMB_MONITOR => {
                     self.working_cfg.layout.monitor = match sel {
@@ -1285,6 +1495,28 @@ impl SettingsState {
             IDC_BTN_OPEN_TOML => {
                 open_config_file(&self.working_cfg);
             }
+            IDC_BTN_EXPORT_SKIN => {
+                let skin_name = self.working_cfg.material.preset.label().to_string();
+                match self.working_cfg.export_skin_toml(&skin_name) {
+                    Ok(path) => {
+                        let fname = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "skin.toml".to_string());
+                        self.status_text = format!("Exported {fname}");
+                        self.status_ok = true;
+                        self.update_status_label(hwnd);
+                    }
+                    Err(e) => {
+                        self.status_text = format!("Export error: {e}");
+                        self.status_ok = false;
+                        self.update_status_label(hwnd);
+                    }
+                }
+            }
+            IDC_BTN_SKINS_DIR => {
+                open_skins_dir();
+            }
 
             IDC_SWATCH_TINT | IDC_PICK_TINT => self.pick_color(hwnd, IDC_EDIT_TINT, IDC_SWATCH_TINT),
             IDC_SWATCH_ACCENT | IDC_PICK_ACCENT => self.pick_color(hwnd, IDC_EDIT_ACCENT, IDC_SWATCH_ACCENT),
@@ -1336,6 +1568,14 @@ impl SettingsState {
                 self.working_cfg.material.use_system_acrylic = !self.working_cfg.material.use_system_acrylic;
                 self.toggle_done(hwnd, id);
             }
+            IDC_CHK_BREATHING => {
+                self.working_cfg.material.ambient_breathing = !self.working_cfg.material.ambient_breathing;
+                self.toggle_done(hwnd, id);
+            }
+            IDC_CHK_ACCENT_ARTWORK => {
+                self.working_cfg.material.accent_from_artwork = !self.working_cfg.material.accent_from_artwork;
+                self.toggle_done(hwnd, id);
+            }
             IDC_CHK_REDUCE_MOTION => {
                 self.working_cfg.physics.reduce_motion = !self.working_cfg.physics.reduce_motion;
                 self.toggle_done(hwnd, id);
@@ -1384,12 +1624,56 @@ impl SettingsState {
                 self.working_cfg.modules.launcher = !self.working_cfg.modules.launcher;
                 self.toggle_done(hwnd, id);
             }
+            IDC_CHK_MOD_PRIVACY => {
+                self.working_cfg.modules.privacy_dots = !self.working_cfg.modules.privacy_dots;
+                self.toggle_done(hwnd, id);
+            }
+            IDC_CHK_MOD_BT => {
+                self.working_cfg.modules.bluetooth_battery = !self.working_cfg.modules.bluetooth_battery;
+                self.toggle_done(hwnd, id);
+            }
+            IDC_CHK_MOD_AUDIO_SW => {
+                self.working_cfg.modules.audio_switcher = !self.working_cfg.modules.audio_switcher;
+                self.toggle_done(hwnd, id);
+            }
+            IDC_CHK_MOD_APP_MIX => {
+                self.working_cfg.modules.app_mixer = !self.working_cfg.modules.app_mixer;
+                self.toggle_done(hwnd, id);
+            }
+            IDC_CHK_MOD_SHELF => {
+                self.working_cfg.modules.file_shelf = !self.working_cfg.modules.file_shelf;
+                self.toggle_done(hwnd, id);
+            }
+            IDC_CHK_MOD_UTILS => {
+                self.working_cfg.modules.quick_utils = !self.working_cfg.modules.quick_utils;
+                self.toggle_done(hwnd, id);
+            }
+            IDC_CHK_MOD_LYRICS => {
+                self.working_cfg.modules.lyrics = !self.working_cfg.modules.lyrics;
+                self.toggle_done(hwnd, id);
+            }
+            IDC_CHK_MOD_POMODORO => {
+                self.working_cfg.modules.pomodoro = !self.working_cfg.modules.pomodoro;
+                self.toggle_done(hwnd, id);
+            }
+            IDC_CHK_MOD_SCRATCH => {
+                self.working_cfg.modules.scratchpad = !self.working_cfg.modules.scratchpad;
+                self.toggle_done(hwnd, id);
+            }
+            IDC_CHK_MOD_OCR => {
+                self.working_cfg.modules.ocr = !self.working_cfg.modules.ocr;
+                self.toggle_done(hwnd, id);
+            }
             IDC_CHK_SHOW_CLOCK => {
                 self.working_cfg.behavior.show_clock_when_idle = !self.working_cfg.behavior.show_clock_when_idle;
                 self.toggle_done(hwnd, id);
             }
             IDC_CHK_CLOCK_24H => {
                 self.working_cfg.behavior.clock_24h = !self.working_cfg.behavior.clock_24h;
+                self.toggle_done(hwnd, id);
+            }
+            IDC_CHK_SHOW_SECONDS => {
+                self.working_cfg.behavior.show_seconds = !self.working_cfg.behavior.show_seconds;
                 self.toggle_done(hwnd, id);
             }
             IDC_CHK_EXP_HOVER => {

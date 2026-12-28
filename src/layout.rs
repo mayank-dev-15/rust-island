@@ -123,12 +123,17 @@ pub fn tab_modes_for_config(cfg: &Config, active_mode: IslandMode) -> Vec<Island
         (IslandMode::ExpandedMedia, cfg.modules.media),
         (
             IslandMode::QuickControls,
-            cfg.modules.audio || cfg.modules.power,
+            cfg.modules.audio || cfg.modules.power || cfg.modules.audio_switcher || cfg.modules.app_mixer,
         ),
         (IslandMode::Telemetry, cfg.modules.telemetry),
-        (IslandMode::Timer, cfg.modules.timer),
+        (IslandMode::Timer, cfg.modules.timer || cfg.modules.pomodoro),
         (IslandMode::Clipboard, cfg.modules.clipboard),
-        (IslandMode::Launcher, cfg.modules.launcher),
+        (IslandMode::Shelf, cfg.modules.file_shelf),
+        (IslandMode::Notes, cfg.modules.scratchpad),
+        (
+            IslandMode::Launcher,
+            cfg.modules.launcher || cfg.modules.quick_utils || cfg.modules.ocr,
+        ),
     ];
     let mut tabs: Vec<IslandMode> = candidates
         .iter()
@@ -147,7 +152,7 @@ pub fn tab_modes_for_config(cfg: &Config, active_mode: IslandMode) -> Vec<Island
 }
 
 /// Computes target logical size, corner radius, and anchor offset for `mode`.
-pub fn target_for_mode(mode: IslandMode, _state: &IslandState, cfg: &Config) -> IslandTarget {
+pub fn target_for_mode(mode: IslandMode, state: &IslandState, cfg: &Config) -> IslandTarget {
     let s = cfg.layout.scale.clamp(0.75, 2.0);
     let base_r = cfg
         .material
@@ -157,6 +162,20 @@ pub fn target_for_mode(mode: IslandMode, _state: &IslandState, cfg: &Config) -> 
         PillStyle::NotchAttached => 0.0,
         PillStyle::FloatingPill => cfg.layout.offset_y * s,
     };
+    let show_lyrics_strip =
+        cfg.modules.lyrics && (!state.lyrics.lines.is_empty() || state.lyrics.loading);
+    let media_h = cfg.layout.expanded_height + if show_lyrics_strip { 34.0 } else { 0.0 };
+    let controls_h = match (cfg.modules.audio_switcher, cfg.modules.app_mixer) {
+        (true, true) => 216.0,
+        (true, false) => 168.0,
+        (false, true) => 196.0,
+        (false, false) => 138.0,
+    };
+    let launcher_h = if cfg.modules.quick_utils || cfg.modules.ocr {
+        184.0
+    } else {
+        152.0
+    };
     let (w, h, r) = match mode {
         IslandMode::Hidden => (cfg.layout.compact_width * 0.52, 6.0, 3.0),
         IslandMode::Compact => (
@@ -165,12 +184,14 @@ pub fn target_for_mode(mode: IslandMode, _state: &IslandState, cfg: &Config) -> 
             base_r.min(cfg.layout.compact_height * 0.5),
         ),
         IslandMode::Notification => ((cfg.layout.expanded_width * 0.88).max(300.0), 78.0, 22.0),
-        IslandMode::ExpandedMedia => (cfg.layout.expanded_width, cfg.layout.expanded_height, 28.0),
-        IslandMode::QuickControls => (cfg.layout.expanded_width, 138.0, 26.0),
+        IslandMode::ExpandedMedia => (cfg.layout.expanded_width, media_h, 28.0),
+        IslandMode::QuickControls => (cfg.layout.expanded_width, controls_h, 26.0),
         IslandMode::Telemetry => (cfg.layout.expanded_width, 150.0, 26.0),
         IslandMode::Timer => ((cfg.layout.expanded_width * 0.92).max(340.0), 148.0, 26.0),
         IslandMode::Clipboard => (cfg.layout.expanded_width, 196.0, 26.0),
-        IslandMode::Launcher => (cfg.layout.expanded_width, 152.0, 26.0),
+        IslandMode::Shelf => (cfg.layout.expanded_width, 196.0, 26.0),
+        IslandMode::Notes => (cfg.layout.expanded_width, 192.0, 26.0),
+        IslandMode::Launcher => (cfg.layout.expanded_width, launcher_h, 26.0),
     };
     let final_r = cfg
         .material
@@ -338,8 +359,8 @@ fn build_expanded_header(
 
     let tabs = tab_modes_for_config(cfg, mode);
     if !tabs.is_empty() && tab_bar.width >= 32.0 * u {
-        let gap = 4.0 * u;
         let max_tabs = tabs.len();
+        let gap = if max_tabs > 6 { 3.0 * u } else { 4.0 * u };
         let tab_w = ((tab_bar.width - gap * (max_tabs.saturating_sub(1) as f32))
             / max_tabs as f32)
             .clamp(22.0 * u, 60.0 * u);
@@ -436,7 +457,29 @@ fn populate_mode_layout(
             if body.width < 20.0 * u || body.height < 20.0 * u {
                 return;
             }
-            let art_s = (body.height * 0.78).clamp(42.0 * u, 70.0 * u);
+            let show_lyrics_strip =
+                cfg.modules.lyrics && (!state.lyrics.lines.is_empty() || state.lyrics.loading);
+            let lyrics_h = if show_lyrics_strip {
+                (28.0 * u).min(body.height * 0.30)
+            } else {
+                0.0
+            };
+            let main_h = if show_lyrics_strip {
+                (body.height - lyrics_h - 6.0 * u).max(20.0 * u)
+            } else {
+                body.height
+            };
+            let main_bottom = body.y + main_h;
+            if show_lyrics_strip && lyrics_h >= 14.0 * u {
+                slots.list_area = RectF::new(
+                    body.x,
+                    body.bottom() - lyrics_h,
+                    body.width,
+                    lyrics_h,
+                );
+            }
+
+            let art_s = (main_h * 0.78).clamp(42.0 * u, 70.0 * u);
             slots.artwork = RectF::new(body.x, body.y, art_s, art_s);
 
             let right_x = slots.artwork.right() + 12.0 * u;
@@ -449,9 +492,9 @@ fn populate_mode_layout(
             slots.title = RectF::new(right_x, body.y, text_w, 20.0 * u);
             slots.subtitle = RectF::new(right_x, slots.title.bottom() + 2.0 * u, text_w, 16.0 * u);
 
-            // Controls row positioned along bottom of right pane.
-            let ctrl_h = (28.0 * u).min(body.height * 0.4);
-            let ctrl_y = (body.bottom() - ctrl_h).max(slots.subtitle.bottom() + 4.0 * u);
+            // Controls row positioned along bottom of right pane (above optional lyrics strip).
+            let ctrl_h = (28.0 * u).min(main_h * 0.4);
+            let ctrl_y = (main_bottom - ctrl_h).max(slots.subtitle.bottom() + 4.0 * u);
             let ctrl_row = RectF::new(right_x, ctrl_y, right_w, ctrl_h);
             slots.controls_row = ctrl_row;
 
@@ -468,12 +511,28 @@ fn populate_mode_layout(
                 });
             }
 
-            // Transport buttons centered cleanly + VolumeMute pinned right.
+            // Transport buttons centered cleanly + optional LyricsToggle left + VolumeMute right.
             let btn_s = (26.0 * u).min(ctrl_h);
             let play_s = (30.0 * u).min(ctrl_h);
             let gap = 10.0 * u;
+            let lyrics_w = if cfg.modules.lyrics { 44.0 * u } else { 0.0 };
+            let lyrics_h = (22.0 * u).min(ctrl_h);
+            let lyrics_rect = RectF::new(
+                ctrl_row.x,
+                ctrl_row.y + (ctrl_row.height - lyrics_h) * 0.5,
+                lyrics_w,
+                lyrics_h,
+            );
+
             let transport_w = btn_s * 2.0 + play_s + gap * 2.0;
-            let tx = ctrl_row.x + ((ctrl_row.width - btn_s - 8.0 * u - transport_w) * 0.5).max(0.0);
+            let left_reserved = if cfg.modules.lyrics {
+                lyrics_w + 8.0 * u
+            } else {
+                0.0
+            };
+            let right_reserved = btn_s + 8.0 * u;
+            let avail_w = (ctrl_row.width - left_reserved - right_reserved).max(0.0);
+            let tx = ctrl_row.x + left_reserved + ((avail_w - transport_w) * 0.5).max(0.0);
             let by = ctrl_row.y + (ctrl_row.height - btn_s) * 0.5;
             let py = ctrl_row.y + (ctrl_row.height - play_s) * 0.5;
 
@@ -482,6 +541,13 @@ fn populate_mode_layout(
             let next_rect = RectF::new(play_rect.right() + gap, by, btn_s, btn_s);
             let mute_rect = RectF::new(ctrl_row.right() - btn_s, by, btn_s, btn_s);
 
+            if cfg.modules.lyrics && lyrics_rect.right() + 4.0 * u <= prev_rect.x {
+                hits.push(HitRegion {
+                    id: ControlId::LyricsToggle,
+                    rect: lyrics_rect,
+                    tooltip: Some("Toggle lyrics"),
+                });
+            }
             hits.push(HitRegion {
                 id: ControlId::MediaPrev,
                 rect: prev_rect,
@@ -507,11 +573,11 @@ fn populate_mode_layout(
         }
         IslandMode::QuickControls => {
             let body = build_expanded_header(mode, cfg, pill, u, slots, hits);
-            let row_h = (32.0 * u).min(body.height * 0.48);
+            let row_h = (30.0 * u).min(body.height * 0.45);
             let vol_row = RectF::new(body.x, body.y + 2.0 * u, body.width, row_h);
             slots.controls_row = vol_row;
 
-            let mute_s = (28.0 * u).min(row_h);
+            let mute_s = (26.0 * u).min(row_h);
             let mute_rect = RectF::new(vol_row.x, vol_row.y + (row_h - mute_s) * 0.5, mute_s, mute_s);
             hits.push(HitRegion {
                 id: ControlId::VolumeMute,
@@ -540,22 +606,100 @@ fn populate_mode_layout(
                 });
             }
 
-            let info_y = vol_row.bottom() + 10.0 * u;
-            let info_h = (body.bottom() - info_y).max(0.0);
-            slots.list_area = RectF::new(body.x, info_y, body.width, info_h);
-            slots.title = RectF::new(body.x, info_y, body.width * 0.65, (20.0 * u).min(info_h));
-            slots.subtitle = RectF::new(
-                body.x,
-                (info_y + 20.0 * u).min(body.bottom()),
-                body.width,
-                (18.0 * u).min(info_h),
-            );
-            slots.trailing_badge = RectF::new(
-                body.right() - 88.0 * u,
-                info_y,
-                88.0 * u,
-                (26.0 * u).min(info_h),
-            );
+            let mut cursor_y = vol_row.bottom() + 8.0 * u;
+
+            if cfg.modules.audio_switcher || cfg.modules.app_mixer {
+                // Output device switcher chip strip (up to 3 active render devices).
+                if cfg.modules.audio_switcher && cursor_y + 22.0 * u <= body.bottom() + 0.5 {
+                    let chip_h = (22.0 * u).min((body.bottom() - cursor_y).max(0.0));
+                    let dev_count = state.audio_devices.len().min(3);
+                    if dev_count > 0 {
+                        let gap = 6.0 * u;
+                        let chip_w =
+                            ((body.width - gap * (dev_count - 1) as f32) / dev_count as f32)
+                                .max(0.0);
+                        for i in 0..dev_count {
+                            let rect = RectF::new(
+                                body.x + (chip_w + gap) * i as f32,
+                                cursor_y,
+                                chip_w,
+                                chip_h,
+                            );
+                            hits.push(HitRegion {
+                                id: ControlId::AudioDeviceSelect(i),
+                                rect,
+                                tooltip: Some("Switch output"),
+                            });
+                        }
+                    }
+                    slots.trailing_badge = RectF::new(body.x, cursor_y, body.width, chip_h);
+                    cursor_y += chip_h + 8.0 * u;
+                }
+
+                // Per-app volume mixer rows (up to 3 sessions).
+                let rem_h = (body.bottom() - cursor_y).max(0.0);
+                slots.list_area = RectF::new(body.x, cursor_y, body.width, rem_h);
+                if cfg.modules.app_mixer && rem_h >= 18.0 * u {
+                    let max_rows = 3usize;
+                    let row_gap = 5.0 * u;
+                    let app_row_h =
+                        ((rem_h - row_gap * (max_rows - 1) as f32) / max_rows as f32)
+                            .clamp(16.0 * u, 24.0 * u);
+                    let visible = state.app_sessions.len().min(max_rows);
+                    let app_mute_s = (20.0 * u).min(app_row_h);
+                    let label_w = (92.0 * u).min(body.width * 0.28);
+                    for i in 0..visible {
+                        let ry = cursor_y + (app_row_h + row_gap) * i as f32;
+                        if ry + app_row_h > body.bottom() + 0.5 {
+                            break;
+                        }
+                        let mute_r = RectF::new(
+                            body.x,
+                            ry + (app_row_h - app_mute_s) * 0.5,
+                            app_mute_s,
+                            app_mute_s,
+                        );
+                        hits.push(HitRegion {
+                            id: ControlId::AppMuteToggle(i),
+                            rect: mute_r,
+                            tooltip: Some("Mute app"),
+                        });
+                        let sx = mute_r.right() + 8.0 * u + label_w + 8.0 * u;
+                        let sw = (body.right() - sx).max(0.0);
+                        let sh = (16.0 * u).min(app_row_h);
+                        if sw >= 36.0 * u {
+                            hits.push(HitRegion {
+                                id: ControlId::AppVolumeSlider(i),
+                                rect: RectF::new(sx, ry + (app_row_h - sh) * 0.5, sw, sh),
+                                tooltip: Some("App volume"),
+                            });
+                        }
+                    }
+                }
+                slots.title = RectF::new(body.x, cursor_y, body.width * 0.6, (18.0 * u).min(rem_h));
+                slots.subtitle = RectF::new(
+                    body.x,
+                    (cursor_y + 18.0 * u).min(body.bottom()),
+                    body.width,
+                    (16.0 * u).min(rem_h),
+                );
+            } else {
+                let info_h = (body.bottom() - cursor_y).max(0.0);
+                slots.list_area = RectF::new(body.x, cursor_y, body.width, info_h);
+                slots.title = RectF::new(body.x, cursor_y, body.width * 0.65, (20.0 * u).min(info_h));
+                slots.subtitle = RectF::new(
+                    body.x,
+                    (cursor_y + 20.0 * u).min(body.bottom()),
+                    body.width,
+                    (18.0 * u).min(info_h),
+                );
+                slots.trailing_badge = RectF::new(
+                    body.right() - 88.0 * u,
+                    cursor_y,
+                    88.0 * u,
+                    (26.0 * u).min(info_h),
+                );
+            }
         }
         IslandMode::Telemetry => {
             let body = build_expanded_header(mode, cfg, pill, u, slots, hits);
@@ -578,16 +722,15 @@ fn populate_mode_layout(
 
             let right_x = slots.artwork.right() + 14.0 * u;
             let right_w = (body.right() - right_x).max(0.0);
-            let val_h = (36.0 * u).min(body.height * 0.45);
-            slots.primary_value = RectF::new(right_x, body.y, right_w * 0.62, val_h);
-            slots.subtitle = RectF::new(right_x, slots.primary_value.bottom(), right_w * 0.62, 16.0 * u);
+            let val_h = (30.0 * u).min(body.height * 0.36);
+            slots.primary_value = RectF::new(right_x, body.y, right_w * 0.58, val_h);
 
             // Start/Pause + Reset on top right.
-            let btn_h = (28.0 * u).min(val_h);
+            let btn_h = (26.0 * u).min(val_h);
             let reset_w = (30.0 * u).min(right_w * 0.14);
-            let start_w = (58.0 * u).min(right_w * 0.24);
-            let reset_rect = RectF::new(body.right() - reset_w, body.y + 4.0 * u, reset_w, btn_h);
-            let start_rect = RectF::new(reset_rect.x - 6.0 * u - start_w, body.y + 4.0 * u, start_w, btn_h);
+            let start_w = (56.0 * u).min(right_w * 0.24);
+            let reset_rect = RectF::new(body.right() - reset_w, body.y + 2.0 * u, reset_w, btn_h);
+            let start_rect = RectF::new(reset_rect.x - 6.0 * u - start_w, body.y + 2.0 * u, start_w, btn_h);
             hits.push(HitRegion {
                 id: ControlId::TimerStartPause,
                 rect: start_rect,
@@ -599,20 +742,46 @@ fn populate_mode_layout(
                 tooltip: Some("Reset"),
             });
 
+            // Middle row: phase subtitle left + optional Pomodoro controls right.
+            let mid_y = slots.primary_value.bottom() + 4.0 * u;
+            let mid_h = (22.0 * u).min((body.bottom() - mid_y).max(0.0));
+            if cfg.modules.pomodoro && mid_h >= 16.0 * u {
+                let skip_w = (38.0 * u).min(right_w * 0.18);
+                let pomo_w = (58.0 * u).min(right_w * 0.26);
+                let skip_rect = RectF::new(body.right() - skip_w, mid_y, skip_w, mid_h);
+                let pomo_rect = RectF::new(skip_rect.x - 6.0 * u - pomo_w, mid_y, pomo_w, mid_h);
+                let sub_w = (pomo_rect.x - 6.0 * u - right_x).max(0.0);
+                slots.subtitle = RectF::new(right_x, mid_y, sub_w, mid_h);
+                hits.push(HitRegion {
+                    id: ControlId::PomodoroToggle,
+                    rect: pomo_rect,
+                    tooltip: Some("Toggle Pomodoro"),
+                });
+                hits.push(HitRegion {
+                    id: ControlId::PomodoroSkip,
+                    rect: skip_rect,
+                    tooltip: Some("Skip phase"),
+                });
+            } else {
+                slots.subtitle = RectF::new(right_x, mid_y, right_w * 0.65, mid_h);
+            }
+
             // Bottom preset pills: 1m, 5m, 15m, 25m.
             let presets: [u32; 4] = [60, 300, 900, 1500];
             let p_h = (24.0 * u).min(body.height * 0.30);
-            let p_y = body.bottom() - p_h;
+            let p_y = (body.bottom() - p_h).max(mid_y + mid_h + 4.0 * u);
             let p_gap = 6.0 * u;
             let p_w = ((right_w - p_gap * 3.0) / 4.0).max(0.0);
             slots.controls_row = RectF::new(right_x, p_y, right_w, p_h);
-            for (i, &secs) in presets.iter().enumerate() {
-                let rect = RectF::new(right_x + (p_w + p_gap) * i as f32, p_y, p_w, p_h);
-                hits.push(HitRegion {
-                    id: ControlId::TimerPreset(secs),
-                    rect,
-                    tooltip: Some("Preset"),
-                });
+            if p_y + p_h <= body.bottom() + 0.5 {
+                for (i, &secs) in presets.iter().enumerate() {
+                    let rect = RectF::new(right_x + (p_w + p_gap) * i as f32, p_y, p_w, p_h);
+                    hits.push(HitRegion {
+                        id: ControlId::TimerPreset(secs),
+                        rect,
+                        tooltip: Some("Preset"),
+                    });
+                }
             }
         }
         IslandMode::Clipboard => {
@@ -645,22 +814,123 @@ fn populate_mode_layout(
                 });
             }
         }
+        IslandMode::Shelf => {
+            let body = build_expanded_header(mode, cfg, pill, u, slots, hits);
+            let top_h = (20.0 * u).min(body.height * 0.22);
+            let clear_w = (54.0 * u).min(body.width * 0.22);
+            slots.title = RectF::new(
+                body.x,
+                body.y,
+                (body.width - clear_w - 8.0 * u).max(0.0),
+                top_h,
+            );
+            let clear_rect = RectF::new(body.right() - clear_w, body.y, clear_w, top_h);
+            hits.push(HitRegion {
+                id: ControlId::ShelfClear,
+                rect: clear_rect,
+                tooltip: Some("Clear shelf"),
+            });
+
+            let list_y = body.y + top_h + 6.0 * u;
+            let list = RectF::new(body.x, list_y, body.width, (body.bottom() - list_y).max(0.0));
+            slots.list_area = list;
+
+            let max_rows = 4usize;
+            let gap = 4.0 * u;
+            let row_h = ((list.height - gap * (max_rows - 1) as f32) / max_rows as f32).max(0.0);
+            let visible = state.shelf_items.len().min(max_rows);
+            let btn_gap = 4.0 * u;
+            let remove_w = (22.0 * u).min(list.width * 0.10);
+            let reveal_w = (24.0 * u).min(list.width * 0.10);
+            for i in 0..visible {
+                let ry = list.y + (row_h + gap) * i as f32;
+                let remove_rect = RectF::new(list.right() - remove_w, ry, remove_w, row_h);
+                let reveal_rect = RectF::new(remove_rect.x - btn_gap - reveal_w, ry, reveal_w, row_h);
+                let open_w = (reveal_rect.x - btn_gap - list.x).max(0.0);
+                if open_w >= 24.0 * u {
+                    hits.push(HitRegion {
+                        id: ControlId::ShelfOpen(i),
+                        rect: RectF::new(list.x, ry, open_w, row_h),
+                        tooltip: Some("Open item"),
+                    });
+                }
+                hits.push(HitRegion {
+                    id: ControlId::ShelfReveal(i),
+                    rect: reveal_rect,
+                    tooltip: Some("Reveal in Explorer"),
+                });
+                hits.push(HitRegion {
+                    id: ControlId::ShelfRemove(i),
+                    rect: remove_rect,
+                    tooltip: Some("Remove"),
+                });
+            }
+        }
+        IslandMode::Notes => {
+            let body = build_expanded_header(mode, cfg, pill, u, slots, hits);
+            let top_h = (22.0 * u).min(body.height * 0.24);
+            let btn_gap = 6.0 * u;
+            let clear_w = (48.0 * u).min(body.width * 0.18);
+            let copy_w = (48.0 * u).min(body.width * 0.18);
+            let clear_rect = RectF::new(body.right() - clear_w, body.y, clear_w, top_h);
+            let copy_rect = RectF::new(clear_rect.x - btn_gap - copy_w, body.y, copy_w, top_h);
+            slots.title = RectF::new(
+                body.x,
+                body.y,
+                (copy_rect.x - 8.0 * u - body.x).max(0.0),
+                top_h,
+            );
+            hits.push(HitRegion {
+                id: ControlId::ScratchpadCopy,
+                rect: copy_rect,
+                tooltip: Some("Copy note"),
+            });
+            hits.push(HitRegion {
+                id: ControlId::ScratchpadClear,
+                rect: clear_rect,
+                tooltip: Some("Clear note"),
+            });
+
+            let area_y = body.y + top_h + 6.0 * u;
+            let area = RectF::new(body.x, area_y, body.width, (body.bottom() - area_y).max(0.0));
+            slots.list_area = area;
+            if area.height >= 16.0 * u && area.width >= 32.0 * u {
+                hits.push(HitRegion {
+                    id: ControlId::ScratchpadInput,
+                    rect: area,
+                    tooltip: Some("Edit scratchpad"),
+                });
+            }
+        }
         IslandMode::Launcher => {
             let body = build_expanded_header(mode, cfg, pill, u, slots, hits);
-            slots.list_area = body;
+            let has_utils = cfg.modules.quick_utils || cfg.modules.ocr;
+            let util_h = if has_utils {
+                (26.0 * u).min(body.height * 0.34)
+            } else {
+                0.0
+            };
+            let grid_bottom = if has_utils {
+                (body.bottom() - util_h - 8.0 * u).max(body.y)
+            } else {
+                body.bottom()
+            };
+            let grid = RectF::new(body.x, body.y, body.width, (grid_bottom - body.y).max(0.0));
+            slots.list_area = grid;
+
             let count = state.launcher.len().min(8);
-            if count > 0 {
+            if count > 0 && grid.height >= 16.0 * u {
                 let cols = count.clamp(1, 4);
                 let rows = count.div_ceil(cols);
                 let gap = 8.0 * u;
-                let tile_w = ((body.width - gap * (cols - 1) as f32) / cols as f32).max(0.0);
-                let tile_h = ((body.height - gap * (rows - 1) as f32) / rows as f32).max(0.0);
+                let tile_w = ((grid.width - gap * (cols - 1) as f32) / cols as f32).max(0.0);
+                let tile_h = ((grid.height - gap * (rows - 1) as f32) / rows as f32).max(0.0);
                 for i in 0..count {
                     let col = i % cols;
                     let row = i / cols;
                     let rect = RectF::new(
-                        body.x + (tile_w + gap) * col as f32,
-                        body.y + (tile_h + gap) * row as f32,
+                        grid.x + (tile_w + gap) * col as f32,
+                        grid.y + (tile_h + gap) * row as f32,
                         tile_w,
                         tile_h,
                     );
@@ -669,6 +939,41 @@ fn populate_mode_layout(
                         rect,
                         tooltip: Some("Launch"),
                     });
+                }
+            }
+
+            if has_utils && util_h >= 16.0 * u {
+                let strip_y = body.bottom() - util_h;
+                let strip = RectF::new(body.x, strip_y, body.width, util_h);
+                slots.controls_row = strip;
+
+                let mut util_buttons: Vec<(ControlId, &'static str)> = Vec::with_capacity(5);
+                if cfg.modules.quick_utils {
+                    util_buttons.push((ControlId::UtilLock, "Lock PC"));
+                    util_buttons.push((ControlId::UtilSleep, "Sleep"));
+                    util_buttons.push((ControlId::UtilDnd, "Do Not Disturb"));
+                    util_buttons.push((ControlId::UtilColorPicker, "Color Picker"));
+                }
+                if cfg.modules.ocr {
+                    util_buttons.push((ControlId::UtilOcr, "Region OCR"));
+                }
+                if !util_buttons.is_empty() {
+                    let u_gap = 6.0 * u;
+                    let u_w = ((strip.width - u_gap * (util_buttons.len() - 1) as f32)
+                        / util_buttons.len() as f32)
+                        .max(0.0);
+                    for (i, (id, tip)) in util_buttons.into_iter().enumerate() {
+                        hits.push(HitRegion {
+                            id,
+                            rect: RectF::new(
+                                strip.x + (u_w + u_gap) * i as f32,
+                                strip.y,
+                                u_w,
+                                strip.height,
+                            ),
+                            tooltip: Some(tip),
+                        });
+                    }
                 }
             }
         }
@@ -787,6 +1092,7 @@ mod tests {
     use crate::physics::PhysicsEngine;
 
     fn populated_state() -> IslandState {
+        use crate::model::{AppAudioSession, AudioDeviceInfo, ShelfItem};
         let mut s = IslandState::default();
         s.clipboard = (0..4)
             .map(|i| ClipboardEntry {
@@ -805,6 +1111,29 @@ mod tests {
                 icon_key: "terminal".to_string(),
             })
             .collect();
+        s.audio_devices = (0..3)
+            .map(|i| AudioDeviceInfo {
+                id: format!("dev-{i}"),
+                name: format!("Speaker {i}"),
+                is_default: i == 0,
+            })
+            .collect();
+        s.app_sessions = (0..3)
+            .map(|i| AppAudioSession {
+                id: format!("sess-{i}"),
+                name: format!("App {i}"),
+                volume: 0.5,
+                muted: false,
+            })
+            .collect();
+        s.shelf_items = (0..4)
+            .map(|i| ShelfItem {
+                path: format!("C:\\temp\\file{i}.txt"),
+                name: format!("file{i}.txt"),
+                is_dir: i == 0,
+            })
+            .collect();
+        s.scratchpad_text = "Quick note".to_string();
         s
     }
 
@@ -945,6 +1274,8 @@ mod tests {
             IslandMode::Telemetry,
             IslandMode::Timer,
             IslandMode::Clipboard,
+            IslandMode::Shelf,
+            IslandMode::Notes,
             IslandMode::Launcher,
         ];
 
@@ -1022,5 +1353,138 @@ mod tests {
             normalized_slider_value(RectF::ZERO, PointF::new(10.0, 10.0)),
             0.0
         );
+    }
+
+    #[test]
+    fn shelf_notes_and_new_controls_disjoint_across_dpis() {
+        let cfg = Config::default();
+        let state = populated_state();
+        for dpi in [96_u32, 120, 144, 192] {
+            for (mode, expected_ids) in [
+                (
+                    IslandMode::ExpandedMedia,
+                    vec![ControlId::LyricsToggle, ControlId::MediaPlayPause],
+                ),
+                (
+                    IslandMode::QuickControls,
+                    vec![
+                        ControlId::AudioDeviceSelect(0),
+                        ControlId::AudioDeviceSelect(2),
+                        ControlId::AppMuteToggle(0),
+                        ControlId::AppVolumeSlider(2),
+                    ],
+                ),
+                (
+                    IslandMode::Timer,
+                    vec![ControlId::PomodoroToggle, ControlId::PomodoroSkip],
+                ),
+                (
+                    IslandMode::Shelf,
+                    vec![
+                        ControlId::ShelfClear,
+                        ControlId::ShelfOpen(0),
+                        ControlId::ShelfReveal(0),
+                        ControlId::ShelfRemove(3),
+                    ],
+                ),
+                (
+                    IslandMode::Notes,
+                    vec![
+                        ControlId::ScratchpadCopy,
+                        ControlId::ScratchpadClear,
+                        ControlId::ScratchpadInput,
+                    ],
+                ),
+                (
+                    IslandMode::Launcher,
+                    vec![
+                        ControlId::LauncherRun(0),
+                        ControlId::UtilLock,
+                        ControlId::UtilSleep,
+                        ControlId::UtilDnd,
+                        ControlId::UtilColorPicker,
+                        ControlId::UtilOcr,
+                    ],
+                ),
+            ] {
+                let mut eng = PhysicsEngine::new(&cfg);
+                eng.set_target(&target_for_mode(mode, &state, &cfg));
+                eng.snap_to_target();
+                let frame = compute_layout(&state, &eng.snapshot(), &cfg, dpi);
+
+                for id in expected_ids {
+                    let hit = frame.hits.iter().find(|h| h.id == id);
+                    assert!(hit.is_some(), "mode {mode:?} dpi {dpi} missing {id:?}");
+                    if let Some(h) = hit {
+                        assert_eq!(hit_test(&frame, h.rect.center()), Some(id));
+                    }
+                }
+                let interactive: Vec<&HitRegion> = frame
+                    .hits
+                    .iter()
+                    .filter(|h| !matches!(h.id, ControlId::PillBody))
+                    .collect();
+                for (i, a) in interactive.iter().enumerate() {
+                    assert!(frame.pill_rect_px.contains(a.rect.center()));
+                    for b in interactive.iter().skip(i + 1) {
+                        assert!(
+                            !rects_overlap_strict(a.rect, b.rect),
+                            "mode {mode:?} dpi {dpi} overlap {:?} vs {:?}",
+                            a.id,
+                            b.id
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tab_modes_gate_shelf_and_notes_flags() {
+        let mut cfg = Config::default();
+        let all = tab_modes_for_config(&cfg, IslandMode::ExpandedMedia);
+        assert!(all.contains(&IslandMode::Shelf));
+        assert!(all.contains(&IslandMode::Notes));
+
+        cfg.modules.file_shelf = false;
+        cfg.modules.scratchpad = false;
+        let filtered = tab_modes_for_config(&cfg, IslandMode::ExpandedMedia);
+        assert!(!filtered.contains(&IslandMode::Shelf));
+        assert!(!filtered.contains(&IslandMode::Notes));
+    }
+
+    #[test]
+    fn expanded_media_lyrics_slot_expands_cleanly() {
+        use crate::model::{LyricLine, LyricsState};
+        let cfg = Config::default();
+        let mut state = IslandState::default();
+        let t_no = target_for_mode(IslandMode::ExpandedMedia, &state, &cfg);
+        assert_eq!(t_no.size.height, cfg.layout.expanded_height);
+
+        state.lyrics = LyricsState {
+            track_key: "artist|song".to_string(),
+            lines: vec![
+                LyricLine {
+                    time_ms: 0,
+                    text: "First line".to_string(),
+                },
+                LyricLine {
+                    time_ms: 5000,
+                    text: "Second line".to_string(),
+                },
+            ],
+            active_index: Some(0),
+            loading: false,
+        };
+        let t_yes = target_for_mode(IslandMode::ExpandedMedia, &state, &cfg);
+        assert!(t_yes.size.height > t_no.size.height);
+
+        let mut eng = PhysicsEngine::new(&cfg);
+        eng.set_target(&t_yes);
+        eng.snap_to_target();
+        let frame = compute_layout(&state, &eng.snapshot(), &cfg, 120);
+        assert!(frame.slots.list_area.height >= 26.0 * frame.dpi_scale);
+        assert!(frame.slots.list_area.y >= frame.slots.controls_row.bottom() + 4.0);
+        assert!(frame.pill_rect_px.contains(frame.slots.list_area.center()));
     }
 }

@@ -26,12 +26,12 @@ use std::path::Path;
 
 use crate::config::{Config, PillStyle};
 use crate::layout::LayoutFrame;
-use crate::model::{ColorRgba, IslandState, RectF};
+use crate::model::{ColorRgba, IslandMode, IslandState, RectF};
 use crate::physics::MorphSnapshot;
 
 use self::artwork::ArtworkCache;
 use self::material::{GlassShellCache, MaterialLut, render_glass_shell_cached};
-use self::sdf::PillSdf;
+use self::sdf::{PillSdf, effective_corner_radius};
 use self::text::TextRenderer;
 use self::views::{SparkHistory, render_active_view};
 
@@ -213,10 +213,19 @@ impl Renderer {
         layout: &LayoutFrame,
         cfg: &Config,
     ) -> RenderResult {
-        let mat = cfg.effective_material();
+        let mut mat = cfg.effective_material();
         let pill = layout.pill_rect_px;
-        let r = layout.corner_radius_px;
         let notch = matches!(cfg.layout.style, PillStyle::NotchAttached);
+        let r = effective_corner_radius(layout.corner_radius_px, pill, mat.corner_style, layout.dpi_scale);
+
+        // Smoothly ghost compact idle pill toward `idle_opacity`, fading to 100% on hover/expand.
+        let idle_mul = if matches!(state.mode, IslandMode::Compact) {
+            let io = mat.idle_opacity.clamp(0.2, 1.0);
+            io + (1.0 - io) * morph.hover_amount.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        mat.opacity = (mat.opacity * idle_mul).clamp(0.05, 1.0);
 
         // Record latest telemetry sample into fixed ring buffers (deduplicated by `sampled_ms`).
         if state.metrics.sampled_ms != 0
@@ -231,7 +240,7 @@ impl Renderer {
             );
         }
 
-        // Update cached squircle album art thumbnail & extract muted ambient color.
+        // Update cached squircle album art thumbnail & extract muted ambient color (if enabled).
         let art_px = layout
             .slots
             .artwork
@@ -239,7 +248,7 @@ impl Renderer {
             .max(layout.slots.artwork.height)
             .ceil()
             .clamp(24.0, 128.0) as u32;
-        let ambient_tint = state
+        let art_tint = state
             .media
             .accent_color
             .or_else(|| self.artwork.update(state.media.artwork_version, state.media.artwork.as_ref(), art_px));
@@ -247,8 +256,9 @@ impl Renderer {
             // Still ensure thumbnail cache stays in sync when accent_color is provided externally.
             let _ = self.artwork.update(state.media.artwork_version, state.media.artwork.as_ref(), art_px);
         }
+        let ambient_tint = if mat.accent_from_artwork { art_tint } else { None };
 
-        let sdf = PillSdf::new(pill, r, notch, layout.dpi_scale);
+        let sdf = PillSdf::new_styled(pill, r, notch, layout.dpi_scale, mat.corner_style);
         let pad = (18.0 * layout.dpi_scale * cfg.layout.scale.clamp(0.75, 2.0)).ceil();
         let (x0, y0, x1, y1) = sdf.bounds_px(pad, buf.width, buf.height);
         let cur_dirty = RectF::new(x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32);
@@ -275,10 +285,12 @@ impl Renderer {
                 layout.dpi_scale,
             );
 
+            let mut view_morph = *morph;
+            view_morph.content_alpha = (view_morph.content_alpha * idle_mul).clamp(0.0, 1.0);
             render_active_view(
                 buf,
                 state,
-                morph,
+                &view_morph,
                 layout,
                 cfg,
                 &mat,
@@ -422,6 +434,68 @@ mod tests {
                     pinned: false,
                 },
             ],
+            privacy: crate::model::PrivacyState {
+                mic_active: true,
+                camera_active: true,
+            },
+            audio_devices: vec![
+                crate::model::AudioDeviceInfo {
+                    id: "dev1".to_string(),
+                    name: "Speakers".to_string(),
+                    is_default: true,
+                },
+                crate::model::AudioDeviceInfo {
+                    id: "dev2".to_string(),
+                    name: "Headphones".to_string(),
+                    is_default: false,
+                },
+            ],
+            app_sessions: vec![
+                crate::model::AppAudioSession {
+                    id: "s1".to_string(),
+                    name: "Spotify".to_string(),
+                    volume: 0.72,
+                    muted: false,
+                },
+                crate::model::AppAudioSession {
+                    id: "s2".to_string(),
+                    name: "Browser".to_string(),
+                    volume: 0.45,
+                    muted: true,
+                },
+            ],
+            shelf_items: vec![
+                crate::model::ShelfItem {
+                    path: "C:\\temp\\notes.md".to_string(),
+                    name: "notes.md".to_string(),
+                    is_dir: false,
+                },
+                crate::model::ShelfItem {
+                    path: "C:\\temp\\renders".to_string(),
+                    name: "renders".to_string(),
+                    is_dir: true,
+                },
+            ],
+            lyrics: crate::model::LyricsState {
+                track_key: "t1".to_string(),
+                lines: vec![
+                    crate::model::LyricLine { time_ms: 85_000, text: "Rust and glass hold the morning light".to_string() },
+                    crate::model::LyricLine { time_ms: 95_000, text: "Quiet springs settle into stillness".to_string() },
+                ],
+                active_index: Some(0),
+                loading: false,
+            },
+            scratchpad_text: "Ship 15 curated skins\nVerify InkPaper contrast\nTest LRCLIB lyrics".to_string(),
+            pomodoro: crate::model::PomodoroState {
+                enabled: true,
+                phase: crate::model::PomodoroPhase::Work,
+                completed_sessions: 1,
+                work_mins: 25,
+                short_break_mins: 5,
+                long_break_mins: 15,
+            },
+            dnd_active: true,
+            last_picked_color: Some("#E0723E".to_string()),
             ..IslandState::default()
         }
     }
@@ -437,6 +511,8 @@ mod tests {
             IslandMode::Timer,
             IslandMode::Notification,
             IslandMode::Clipboard,
+            IslandMode::Shelf,
+            IslandMode::Notes,
             IslandMode::Launcher,
         ];
         for &preset in GlassPreset::ALL {
@@ -580,6 +656,86 @@ mod tests {
             let buf = renderer.render_headless(&state, &morph, &frame, &cfg);
             let p = out_dir.join(format!("{name}.bmp"));
             let _ = buf.save_bmp_over(&p, bg);
+        }
+    }
+
+    #[test]
+    fn new_styles_and_all_15_skins_render_cleanly() {
+        use crate::config::{BorderStyle, CompactStyle, CornerStyle};
+        let out_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("skin_previews");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let mut renderer = Renderer::new().expect("renderer init");
+        let dark_bg = ColorRgba::from_rgb_u8(28, 30, 36);
+        let light_bg = ColorRgba::from_rgb_u8(226, 224, 218);
+
+        for &preset in GlassPreset::ALL {
+            let mut cfg = Config::default();
+            cfg.material.apply_preset(preset);
+            cfg.validate();
+            let state = rich_state(IslandMode::ExpandedMedia);
+            let mut phys = PhysicsEngine::new(&cfg);
+            phys.set_target(&layout::target_for_mode(IslandMode::ExpandedMedia, &state, &cfg));
+            phys.snap_to_target();
+            let morph = phys.snapshot();
+            let frame = layout::compute_layout(&state, &morph, &cfg, 120);
+            renderer.invalidate();
+            let buf = renderer.render_headless(&state, &morph, &frame, &cfg);
+            assert_premul_invariant(&buf, preset.slug());
+            let bg = if matches!(preset, GlassPreset::InkPaper | GlassPreset::SakuraFrost) {
+                light_bg
+            } else {
+                dark_bg
+            };
+            let _ = buf.save_bmp_over(&out_dir.join(format!("{}.bmp", preset.slug())), bg);
+        }
+
+        for &eq in crate::config::EqStyle::ALL {
+            let mut cfg = Config::default();
+            cfg.material.eq_style = eq;
+            cfg.material.ambient_breathing = true;
+            let state = rich_state(IslandMode::ExpandedMedia);
+            let mut phys = PhysicsEngine::new(&cfg);
+            phys.set_target(&layout::target_for_mode(IslandMode::ExpandedMedia, &state, &cfg));
+            phys.snap_to_target();
+            let mut morph = phys.snapshot();
+            morph.orb_phase = 0.25;
+            let frame = layout::compute_layout(&state, &morph, &cfg, 120);
+            let buf = renderer.render_headless(&state, &morph, &frame, &cfg);
+            assert_premul_invariant(&buf, &format!("eq={eq:?}"));
+        }
+
+        for &corner in CornerStyle::ALL {
+            for &border in BorderStyle::ALL {
+                let mut cfg = Config::default();
+                cfg.material.corner_style = corner;
+                cfg.material.border_style = border;
+                cfg.material.texture_grain = if border == BorderStyle::Glow { 0.0 } else { 0.7 };
+                cfg.material.idle_opacity = 0.45;
+                cfg.material.accent_from_artwork = false;
+                let state = rich_state(IslandMode::Compact);
+                let mut phys = PhysicsEngine::new(&cfg);
+                phys.set_target(&layout::target_for_mode(IslandMode::Compact, &state, &cfg));
+                phys.snap_to_target();
+                let morph = phys.snapshot();
+                let frame = layout::compute_layout(&state, &morph, &cfg, 120);
+                let buf = renderer.render_headless(&state, &morph, &frame, &cfg);
+                assert_premul_invariant(&buf, &format!("{corner:?}/{border:?}"));
+            }
+        }
+
+        for &compact in CompactStyle::ALL {
+            let mut cfg = Config::default();
+            cfg.layout.compact_style = compact;
+            let state = rich_state(IslandMode::Compact);
+            let mut phys = PhysicsEngine::new(&cfg);
+            phys.set_target(&layout::target_for_mode(IslandMode::Compact, &state, &cfg));
+            phys.snap_to_target();
+            let morph = phys.snapshot();
+            let frame = layout::compute_layout(&state, &morph, &cfg, 120);
+            let buf = renderer.render_headless(&state, &morph, &frame, &cfg);
+            assert_premul_invariant(&buf, &format!("compact={compact:?}"));
         }
     }
 

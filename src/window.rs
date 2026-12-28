@@ -22,9 +22,11 @@ use windows::Win32::Graphics::Gdi::{
     SelectObject, SetWindowRgn,
 };
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, RemoveClipboardFormatListener,
+    AddClipboardFormatListener, CloseClipboard, GetClipboardData, OpenClipboard,
+    RemoveClipboardFormatListener,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
@@ -32,27 +34,29 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
     GetMessageW, GetWindowLongPtrW, GWLP_USERDATA, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST,
     IDC_ARROW, KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
-    WM_APP, WM_CLIPBOARDUPDATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_POWERBROADCAST,
-    WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+    ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_CHAR, WM_CLIPBOARDUPDATE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::config::{self, Config, GlassPreset, PillStyle};
 use crate::layout::{self, LayoutFrame};
 use crate::model::{
-    AppEvent, AudioState, ControlId, IslandMode, IslandState, MediaInfo,
-    MonitorInfo, NotificationItem, NotificationKind, PlaybackStatus, PointF, RectF, SystemMetrics,
-    UserCommand,
+    AppEvent, AudioState, ControlId, IslandMode, IslandState, MediaInfo, MonitorInfo,
+    NotificationItem, NotificationKind, PlaybackStatus, PointF, PomodoroPhase, RectF, ShelfItem,
+    SystemMetrics, UserCommand,
 };
 use crate::physics::{DragSnapOutcome, PhysicsEngine};
 use crate::render::{PixelBuffer, Renderer, backdrop};
@@ -69,6 +73,73 @@ pub const WM_APP_TRAY: u32 = WM_APP + 2;
 pub const WM_APP_OPEN_SETTINGS: u32 = WM_APP + 3;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_DROPFILES: u32 = 0x0233;
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct ShelfStore {
+    items: Vec<ShelfStoreEntry>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ShelfStoreEntry {
+    path: String,
+    name: String,
+    is_dir: bool,
+}
+
+fn load_shelf_items() -> Vec<ShelfItem> {
+    let path = config::shelf_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(store) = toml::from_str::<ShelfStore>(&raw) else {
+        return Vec::new();
+    };
+    store
+        .items
+        .into_iter()
+        .take(16)
+        .map(|e| ShelfItem {
+            path: e.path,
+            name: e.name,
+            is_dir: e.is_dir,
+        })
+        .collect()
+}
+
+fn save_shelf_items(items: &[ShelfItem]) {
+    let path = config::shelf_path();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let store = ShelfStore {
+        items: items
+            .iter()
+            .take(16)
+            .map(|e| ShelfStoreEntry {
+                path: e.path.clone(),
+                name: e.name.clone(),
+                is_dir: e.is_dir,
+            })
+            .collect(),
+    };
+    if let Ok(body) = toml::to_string_pretty(&store) {
+        let tmp = path.with_extension("toml.tmp");
+        if std::fs::write(&tmp, body).is_ok() {
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn load_scratchpad_text() -> String {
+    let path = config::scratchpad_path();
+    std::fs::read_to_string(path).unwrap_or_default()
+}
 
 const PILL_CLASS: PCWSTR = w!("RustIslandHostWindow");
 const BACKDROP_CLASS: PCWSTR = w!("RustIslandBackdropWindow");
@@ -83,6 +154,87 @@ const TIMER_NOTIFICATION: usize = 5;
 const TIMER_CLOCK: usize = 6;
 const TIMER_COUNTDOWN_DONE: usize = 7;
 const TIMER_POINTER_FRAME: usize = 8;
+const TIMER_NOTES_SAVE: usize = 9;
+
+const CF_UNICODETEXT_FMT: u32 = 13;
+const MAX_NOTE_CHARS: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoteKeyAction {
+    None,
+    Changed,
+    ExitEdit,
+    Paste,
+    Copy,
+    Cut,
+}
+
+fn apply_note_char(text: &mut String, code_unit: u32) -> NoteKeyAction {
+    match code_unit {
+        // Backspace
+        0x08 => {
+            if text.pop().is_some() {
+                NoteKeyAction::Changed
+            } else {
+                NoteKeyAction::None
+            }
+        }
+        // Enter / Carriage return
+        0x0D | 0x0A => {
+            if text.chars().count() < MAX_NOTE_CHARS {
+                text.push('\n');
+                NoteKeyAction::Changed
+            } else {
+                NoteKeyAction::None
+            }
+        }
+        // Escape
+        0x1B => NoteKeyAction::ExitEdit,
+        // Ctrl+V paste
+        0x16 => NoteKeyAction::Paste,
+        // Ctrl+C copy
+        0x03 => NoteKeyAction::Copy,
+        // Ctrl+X cut
+        0x18 => NoteKeyAction::Cut,
+        // Printable Unicode scalar
+        c if c >= 0x20 && c != 0x7F => {
+            if let Some(ch) = char::from_u32(c)
+                && text.chars().count() < MAX_NOTE_CHARS
+            {
+                text.push(ch);
+                NoteKeyAction::Changed
+            } else {
+                NoteKeyAction::None
+            }
+        }
+        _ => NoteKeyAction::None,
+    }
+}
+
+fn read_live_clipboard_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT_FMT).ok()?;
+            let ptr = GlobalLock(windows::Win32::Foundation::HGLOBAL(handle.0)).cast::<u16>();
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < MAX_NOTE_CHARS && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let s = String::from_utf16_lossy(slice);
+            let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(handle.0));
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
 
 #[derive(Default)]
 struct CliOptions {
@@ -133,21 +285,36 @@ fn monotonic_ms() -> u64 {
     unsafe { GetTickCount64() }
 }
 
-fn format_local_clock(use_24h: bool) -> (String, u32) {
+fn format_local_clock(use_24h: bool, show_seconds: bool) -> (String, u32) {
     // SAFETY: `GetLocalTime` writes into stack-allocated `SYSTEMTIME`.
     let st = unsafe { GetLocalTime() };
-    let text = if use_24h {
-        format!("{:02}:{:02}", st.wHour, st.wMinute)
-    } else {
-        let h12 = match st.wHour % 12 {
-            0 => 12,
-            h => h,
-        };
-        let suffix = if st.wHour >= 12 { "PM" } else { "AM" };
-        format!("{h12}:{:02} {suffix}", st.wMinute)
+    let text = match (use_24h, show_seconds) {
+        (true, true) => format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond),
+        (true, false) => format!("{:02}:{:02}", st.wHour, st.wMinute),
+        (false, true) => {
+            let h12 = match st.wHour % 12 {
+                0 => 12,
+                h => h,
+            };
+            let suffix = if st.wHour >= 12 { "PM" } else { "AM" };
+            format!("{h12}:{:02}:{:02} {suffix}", st.wMinute, st.wSecond)
+        }
+        (false, false) => {
+            let h12 = match st.wHour % 12 {
+                0 => 12,
+                h => h,
+            };
+            let suffix = if st.wHour >= 12 { "PM" } else { "AM" };
+            format!("{h12}:{:02} {suffix}", st.wMinute)
+        }
     };
-    let secs_left = (60u32.saturating_sub(st.wSecond as u32)).max(1);
-    (text, secs_left * 1000 + 40)
+    let next_ms = if show_seconds {
+        (1000u32.saturating_sub(st.wMilliseconds as u32)).max(16) + 15
+    } else {
+        let secs_left = (60u32.saturating_sub(st.wSecond as u32)).max(1);
+        secs_left * 1000 + 40
+    };
+    (text, next_ms)
 }
 
 fn enumerate_monitors() -> Vec<MonitorInfo> {
@@ -230,7 +397,7 @@ fn render_previews(dir: &PathBuf) -> Result<(), String> {
 
     let base_state = IslandState {
         now_ms: now,
-        compact_clock: format_local_clock(true).0,
+        compact_clock: format_local_clock(true, false).0,
         active_monitor: MonitorInfo {
             dpi: 120,
             ..MonitorInfo::default()
@@ -478,26 +645,40 @@ struct AppRuntime {
     dragging_slider: Option<ControlId>,
     next_notif_id: u64,
     next_clip_id: u64,
+    last_expanded_mode: IslandMode,
+    lyrics_enabled: bool,
+    last_bt_connected: Vec<String>,
+    notes_editing: bool,
+    notes_dirty_save: bool,
     shut_down: bool,
+}
+
+fn is_remembered_tab(mode: IslandMode) -> bool {
+    matches!(
+        mode,
+        IslandMode::ExpandedMedia
+            | IslandMode::QuickControls
+            | IslandMode::Telemetry
+            | IslandMode::Timer
+            | IslandMode::Clipboard
+            | IslandMode::Launcher
+            | IslandMode::Shelf
+            | IslandMode::Notes
+    )
+}
+
+fn resolve_preferred_expand_mode(last_expanded: IslandMode, cfg: &Config) -> IslandMode {
+    let tabs = layout::tab_modes_for_config(cfg, IslandMode::Compact);
+    if is_remembered_tab(last_expanded) && tabs.contains(&last_expanded) {
+        last_expanded
+    } else {
+        tabs.into_iter().next().unwrap_or(IslandMode::ExpandedMedia)
+    }
 }
 
 impl AppRuntime {
     fn preferred_expand_mode(&self) -> IslandMode {
-        if self.cfg.modules.media && self.state.media.has_media() {
-            IslandMode::ExpandedMedia
-        } else if self.cfg.modules.audio || self.cfg.modules.power {
-            IslandMode::QuickControls
-        } else if self.cfg.modules.telemetry {
-            IslandMode::Telemetry
-        } else if self.cfg.modules.timer {
-            IslandMode::Timer
-        } else if self.cfg.modules.clipboard {
-            IslandMode::Clipboard
-        } else if self.cfg.modules.launcher {
-            IslandMode::Launcher
-        } else {
-            IslandMode::ExpandedMedia
-        }
+        resolve_preferred_expand_mode(self.last_expanded_mode, &self.cfg)
     }
 
     fn effective_visible(&self) -> bool {
@@ -556,7 +737,8 @@ impl AppRuntime {
             let _ = KillTimer(Some(self.hwnd), TIMER_CLOCK);
         }
         if self.cfg.behavior.show_clock_when_idle && self.effective_visible() {
-            let (_txt, next_ms) = format_local_clock(self.cfg.behavior.clock_24h);
+            let (_txt, next_ms) =
+                format_local_clock(self.cfg.behavior.clock_24h, self.cfg.behavior.show_seconds);
             unsafe {
                 let _ = SetTimer(Some(self.hwnd), TIMER_CLOCK, next_ms, None);
             }
@@ -611,8 +793,14 @@ impl AppRuntime {
                 let _ = KillTimer(Some(self.hwnd), TIMER_COLLAPSE);
             }
         }
+        if next != IslandMode::Notes && self.notes_editing {
+            self.exit_notes_edit(true);
+        }
         self.state.prev_mode = self.state.mode;
         self.state.mode = next;
+        if is_remembered_tab(next) {
+            self.last_expanded_mode = next;
+        }
         self.state.revision = self.state.revision.wrapping_add(1);
         let target = layout::target_for_mode(next, &self.state, &self.cfg);
         self.physics.set_target(&target);
@@ -624,6 +812,11 @@ impl AppRuntime {
         self.apply_zorder_and_clickthrough();
         self.sync_telemetry_gate();
         self.sync_clock_timer();
+        if self.state.mode == IslandMode::QuickControls
+            && (self.cfg.modules.audio_switcher || self.cfg.modules.app_mixer)
+        {
+            self.sensors.handle_command(&UserCommand::RefreshAudioSessions);
+        }
         self.render_now();
         self.sync_anim_timer();
     }
@@ -804,7 +997,8 @@ impl AppRuntime {
         let target = layout::target_for_mode(self.state.mode, &self.state, &self.cfg);
         self.physics.set_target(&target);
 
-        let (clock_txt, _) = format_local_clock(self.cfg.behavior.clock_24h);
+        let (clock_txt, _) =
+            format_local_clock(self.cfg.behavior.clock_24h, self.cfg.behavior.show_seconds);
         self.state.compact_clock = clock_txt;
 
         if let Some(ref mut tray) = self.tray {
@@ -816,6 +1010,11 @@ impl AppRuntime {
         self.apply_zorder_and_clickthrough();
         self.sync_telemetry_gate();
         self.sync_clock_timer();
+        if self.state.mode == IslandMode::QuickControls
+            && (self.cfg.modules.audio_switcher || self.cfg.modules.app_mixer)
+        {
+            self.sensors.handle_command(&UserCommand::RefreshAudioSessions);
+        }
         self.render_now();
         self.sync_anim_timer();
     }
@@ -825,7 +1024,10 @@ impl AppRuntime {
         let mut dirty = false;
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                AppEvent::MediaUpdated(media) => {
+                AppEvent::MediaUpdated(mut media) => {
+                    if !self.cfg.material.accent_from_artwork {
+                        media.accent_color = None;
+                    }
                     let prev_track = (self.state.media.title.clone(), self.state.media.artist.clone());
                     let new_track = (media.title.clone(), media.artist.clone());
                     let changed_track = media.has_media() && prev_track != new_track;
@@ -833,8 +1035,18 @@ impl AppRuntime {
                     self.state.revision = self.state.revision.wrapping_add(1);
                     if changed_track {
                         self.physics.on_track_switch(1);
+                        if self.lyrics_enabled && self.cfg.modules.lyrics {
+                            let req = UserCommand::FetchLyrics {
+                                title: self.state.media.title.clone(),
+                                artist: self.state.media.artist.clone(),
+                                album: self.state.media.album.clone(),
+                                duration_secs: self.state.media.duration_secs,
+                            };
+                            self.sensors.handle_command(&req);
+                        }
                         if self.cfg.behavior.expand_on_media_change
                             && self.cfg.modules.media
+                            && !self.state.dnd_active
                             && self.state.mode == IslandMode::Compact
                             && !self.state.fullscreen_occluded
                         {
@@ -851,6 +1063,11 @@ impl AppRuntime {
                             });
                             continue;
                         }
+                    }
+                    if !self.state.lyrics.lines.is_empty() {
+                        let pos_ms = (self.state.media.interpolated_position_secs(monotonic_ms())
+                            * 1000.0) as u64;
+                        self.state.lyrics.active_index = self.state.lyrics.active_line_at(pos_ms);
                     }
                     dirty = true;
                 }
@@ -917,7 +1134,14 @@ impl AppRuntime {
                 }
                 AppEvent::ModeRequested(mode) => {
                     self.visible = mode != IslandMode::Hidden;
-                    self.set_mode(mode, true);
+                    let target = if mode == IslandMode::ExpandedMedia
+                        && !self.state.mode.is_expanded()
+                    {
+                        self.preferred_expand_mode()
+                    } else {
+                        mode
+                    };
+                    self.set_mode(target, true);
                     dirty = false;
                 }
                 AppEvent::ToggleVisibility => {
@@ -953,6 +1177,129 @@ impl AppRuntime {
                     dirty = true;
                 }
                 AppEvent::Wakeup => {
+                    dirty = true;
+                }
+                AppEvent::PrivacyUpdated(privacy) => {
+                    if self.state.privacy != privacy {
+                        self.state.privacy = privacy;
+                        self.state.revision = self.state.revision.wrapping_add(1);
+                        dirty = true;
+                    }
+                }
+                AppEvent::BluetoothUpdated(devices) => {
+                    let prev_names = self.last_bt_connected.clone();
+                    let now_connected: Vec<String> = devices
+                        .iter()
+                        .filter(|d| d.connected)
+                        .map(|d| d.name.clone())
+                        .collect();
+                    let newly_connected = devices.iter().find(|d| {
+                        d.connected && !prev_names.iter().any(|p| p == &d.name)
+                    });
+                    if let Some(dev) = newly_connected
+                        && self.cfg.modules.bluetooth_battery
+                        && self.cfg.modules.notifications
+                        && !self.state.dnd_active
+                        && !prev_names.is_empty()
+                    {
+                        let body = match dev.battery_percent {
+                            Some(pct) => format!("Connected · Battery {pct}%"),
+                            None => "Audio device connected".to_string(),
+                        };
+                        let title = dev.name.clone();
+                        let progress = dev.battery_percent.map(|p| (p as f32 / 100.0).clamp(0.0, 1.0));
+                        let id = self.next_notif_id();
+                        self.push_notification(NotificationItem {
+                            id,
+                            kind: NotificationKind::Battery,
+                            title,
+                            body,
+                            progress,
+                            ttl_ms: 2800,
+                            created_ms: monotonic_ms(),
+                            accent: None,
+                        });
+                    }
+                    self.last_bt_connected = now_connected;
+                    self.state.bluetooth_devices = devices;
+                    self.state.revision = self.state.revision.wrapping_add(1);
+                    dirty = true;
+                }
+                AppEvent::AudioDevicesUpdated(devices) => {
+                    self.state.audio_devices = devices;
+                    self.state.revision = self.state.revision.wrapping_add(1);
+                    dirty = true;
+                }
+                AppEvent::AppSessionsUpdated(sessions) => {
+                    self.state.app_sessions = sessions;
+                    self.state.revision = self.state.revision.wrapping_add(1);
+                    dirty = true;
+                }
+                AppEvent::LyricsUpdated(mut lyrics) => {
+                    if !lyrics.lines.is_empty() {
+                        let pos_ms = (self.state.media.interpolated_position_secs(monotonic_ms())
+                            * 1000.0) as u64;
+                        lyrics.active_index = lyrics.active_line_at(pos_ms);
+                    }
+                    self.state.lyrics = lyrics;
+                    self.state.revision = self.state.revision.wrapping_add(1);
+                    if self.state.mode == IslandMode::ExpandedMedia {
+                        let target =
+                            layout::target_for_mode(self.state.mode, &self.state, &self.cfg);
+                        self.physics.set_target(&target);
+                    }
+                    dirty = true;
+                }
+                AppEvent::ShelfUpdated(items) => {
+                    self.state.shelf_items = items;
+                    save_shelf_items(&self.state.shelf_items);
+                    self.state.revision = self.state.revision.wrapping_add(1);
+                    dirty = true;
+                }
+                AppEvent::OcrResult(text) => {
+                    let preview: String = text.lines().next().unwrap_or(&text).chars().take(64).collect();
+                    let id = self.next_notif_id();
+                    self.push_notification(NotificationItem {
+                        id,
+                        kind: NotificationKind::Clipboard,
+                        title: if text.is_empty() {
+                            "OCR".to_string()
+                        } else {
+                            "OCR Copied".to_string()
+                        },
+                        body: if preview.is_empty() {
+                            "No text detected".to_string()
+                        } else {
+                            preview
+                        },
+                        progress: None,
+                        ttl_ms: 2800,
+                        created_ms: monotonic_ms(),
+                        accent: None,
+                    });
+                }
+                AppEvent::PickedColor(hex) => {
+                    self.state.last_picked_color = Some(hex.clone());
+                    let id = self.next_notif_id();
+                    self.push_notification(NotificationItem {
+                        id,
+                        kind: NotificationKind::Clipboard,
+                        title: "Color Picked".to_string(),
+                        body: format!("{hex} copied"),
+                        progress: None,
+                        ttl_ms: 2200,
+                        created_ms: monotonic_ms(),
+                        accent: crate::model::ColorRgba::from_hex(&hex),
+                    });
+                }
+                AppEvent::ScratchpadUpdated(text) => {
+                    self.state.scratchpad_text = text;
+                    self.state.revision = self.state.revision.wrapping_add(1);
+                    dirty = true;
+                }
+                AppEvent::DndChanged(active) => {
+                    self.state.dnd_active = active;
+                    self.state.revision = self.state.revision.wrapping_add(1);
                     dirty = true;
                 }
                 AppEvent::Quit => {
@@ -1156,6 +1503,365 @@ impl AppRuntime {
             ControlId::NotificationDismiss => {
                 self.dismiss_notification();
             }
+            ControlId::AudioDeviceSelect(idx) => {
+                if let Some(dev) = self.state.audio_devices.get(idx) {
+                    let id = dev.id.clone();
+                    self.physics.pulse(0.35);
+                    self.sensors.handle_command(&UserCommand::SetAudioDevice(id));
+                    self.sync_anim_timer();
+                }
+            }
+            ControlId::AppVolumeSlider(idx) => {
+                if let Some(reg) = self.frame.hits.iter().find(|r| r.id == id)
+                    && let Some(sess) = self.state.app_sessions.get_mut(idx)
+                {
+                    let norm = layout::normalized_slider_value(reg.rect, pt);
+                    sess.volume = norm;
+                    let sid = sess.id.clone();
+                    self.sensors
+                        .handle_command(&UserCommand::SetAppVolume { id: sid, volume: norm });
+                    self.render_now();
+                }
+            }
+            ControlId::AppMuteToggle(idx) => {
+                if let Some(sess) = self.state.app_sessions.get_mut(idx) {
+                    sess.muted = !sess.muted;
+                    let sid = sess.id.clone();
+                    self.physics.pulse(0.25);
+                    self.sensors.handle_command(&UserCommand::ToggleAppMute(sid));
+                    self.render_now();
+                    self.sync_anim_timer();
+                }
+            }
+            ControlId::ShelfOpen(idx) => {
+                if let Some(item) = self.state.shelf_items.get(idx) {
+                    let path = item.path.clone();
+                    self.sensors.handle_command(&UserCommand::OpenShelfItem(path));
+                }
+            }
+            ControlId::ShelfReveal(idx) => {
+                if let Some(item) = self.state.shelf_items.get(idx) {
+                    let path = item.path.clone();
+                    self.sensors.handle_command(&UserCommand::RevealShelfItem(path));
+                }
+            }
+            ControlId::ShelfRemove(idx) => {
+                if idx < self.state.shelf_items.len() {
+                    self.state.shelf_items.remove(idx);
+                    save_shelf_items(&self.state.shelf_items);
+                    self.state.revision = self.state.revision.wrapping_add(1);
+                    self.render_now();
+                }
+            }
+            ControlId::ShelfClear => {
+                self.state.shelf_items.clear();
+                save_shelf_items(&self.state.shelf_items);
+                self.state.revision = self.state.revision.wrapping_add(1);
+                self.render_now();
+            }
+            ControlId::UtilLock => {
+                self.sensors.handle_command(&UserCommand::SystemLock);
+            }
+            ControlId::UtilSleep => {
+                self.sensors.handle_command(&UserCommand::SystemSleep);
+            }
+            ControlId::UtilDnd => {
+                self.physics.pulse(0.35);
+                self.sensors.handle_command(&UserCommand::ToggleDnd);
+                self.sync_anim_timer();
+            }
+            ControlId::UtilColorPicker => {
+                self.sensors.handle_command(&UserCommand::StartColorPicker);
+            }
+            ControlId::UtilOcr => {
+                self.sensors.handle_command(&UserCommand::StartRegionOcr);
+            }
+            ControlId::LyricsToggle => {
+                self.lyrics_enabled = !self.lyrics_enabled;
+                if self.lyrics_enabled && self.cfg.modules.lyrics && self.state.media.has_media() {
+                    let req = UserCommand::FetchLyrics {
+                        title: self.state.media.title.clone(),
+                        artist: self.state.media.artist.clone(),
+                        album: self.state.media.album.clone(),
+                        duration_secs: self.state.media.duration_secs,
+                    };
+                    self.sensors.handle_command(&req);
+                } else {
+                    self.state.lyrics = crate::model::LyricsState::default();
+                }
+                self.physics.pulse(0.30);
+                self.render_now();
+                self.sync_anim_timer();
+            }
+            ControlId::PomodoroToggle => {
+                self.state.pomodoro.enabled = !self.state.pomodoro.enabled;
+                if self.state.pomodoro.enabled {
+                    self.state.pomodoro.phase = PomodoroPhase::Work;
+                    let secs = (self.state.pomodoro.work_mins.max(1) * 60) as f64;
+                    self.state.timer.is_stopwatch = false;
+                    self.state.timer.running = false;
+                    self.state.timer.duration_secs = secs;
+                    self.state.timer.remaining_secs = secs;
+                    self.state.timer.label = "Focus".to_string();
+                }
+                self.sync_countdown_timer();
+                self.physics.pulse(0.35);
+                self.render_now();
+                self.sync_anim_timer();
+            }
+            ControlId::PomodoroSkip => {
+                self.advance_pomodoro_phase(false);
+            }
+            ControlId::ScratchpadInput => {
+                if self.notes_editing {
+                    self.exit_notes_edit(true);
+                } else {
+                    self.enter_notes_edit();
+                }
+            }
+            ControlId::ScratchpadCopy => {
+                if !self.state.scratchpad_text.is_empty() {
+                    let text = self.state.scratchpad_text.clone();
+                    self.sensors
+                        .handle_command(&UserCommand::CopyToClipboard(text));
+                    let id = self.next_notif_id();
+                    self.push_notification(NotificationItem {
+                        id,
+                        kind: NotificationKind::Clipboard,
+                        title: "Notes Copied".to_string(),
+                        body: format!("{} chars", self.state.scratchpad_text.chars().count()),
+                        progress: None,
+                        ttl_ms: 1500,
+                        created_ms: monotonic_ms(),
+                        accent: None,
+                    });
+                }
+            }
+            ControlId::ScratchpadClear => {
+                self.state.scratchpad_text.clear();
+                self.notes_dirty_save = false;
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_NOTES_SAVE);
+                }
+                self.sensors
+                    .handle_command(&UserCommand::SaveScratchpad(String::new()));
+                self.render_now();
+            }
+        }
+    }
+
+    fn enter_notes_edit(&mut self) {
+        if self.notes_editing || self.state.mode != IslandMode::Notes {
+            return;
+        }
+        self.notes_editing = true;
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_COLLAPSE);
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            if (ex & (WS_EX_NOACTIVATE.0 as isize)) != 0 {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE.0 as isize));
+            }
+            let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(Some(self.hwnd));
+        }
+        self.physics.pulse(0.22);
+        self.render_now();
+        self.sync_anim_timer();
+    }
+
+    fn exit_notes_edit(&mut self, flush_save: bool) {
+        if !self.notes_editing {
+            return;
+        }
+        self.notes_editing = false;
+        unsafe {
+            let ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+            if (ex & (WS_EX_NOACTIVATE.0 as isize)) == 0 {
+                SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex | (WS_EX_NOACTIVATE.0 as isize));
+            }
+        }
+        if flush_save && self.notes_dirty_save {
+            self.flush_notes_save();
+        }
+        self.render_now();
+        self.sync_anim_timer();
+    }
+
+    fn schedule_notes_save(&mut self) {
+        self.notes_dirty_save = true;
+        unsafe {
+            let _ = SetTimer(Some(self.hwnd), TIMER_NOTES_SAVE, 400, None);
+        }
+    }
+
+    fn flush_notes_save(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_NOTES_SAVE);
+        }
+        self.notes_dirty_save = false;
+        let saved = self.state.scratchpad_text.clone();
+        self.sensors
+            .handle_command(&UserCommand::SaveScratchpad(saved));
+    }
+
+    fn on_note_char(&mut self, code_unit: u32) {
+        if !self.notes_editing || self.state.mode != IslandMode::Notes {
+            return;
+        }
+        match apply_note_char(&mut self.state.scratchpad_text, code_unit) {
+            NoteKeyAction::None => {}
+            NoteKeyAction::Changed => {
+                self.state.revision = self.state.revision.wrapping_add(1);
+                self.schedule_notes_save();
+                self.render_now();
+            }
+            NoteKeyAction::ExitEdit => {
+                self.exit_notes_edit(true);
+            }
+            NoteKeyAction::Paste => {
+                let clip = read_live_clipboard_text(self.hwnd)
+                    .or_else(|| self.state.clipboard.first().map(|e| e.full_text.clone()));
+                if let Some(s) = clip {
+                    let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+                    let avail = MAX_NOTE_CHARS.saturating_sub(self.state.scratchpad_text.chars().count());
+                    if avail > 0 && !normalized.is_empty() {
+                        let snippet: String = normalized.chars().take(avail).collect();
+                        self.state.scratchpad_text.push_str(&snippet);
+                        self.state.revision = self.state.revision.wrapping_add(1);
+                        self.schedule_notes_save();
+                        self.render_now();
+                    }
+                }
+            }
+            NoteKeyAction::Copy => {
+                if !self.state.scratchpad_text.is_empty() {
+                    let text = self.state.scratchpad_text.clone();
+                    self.sensors
+                        .handle_command(&UserCommand::CopyToClipboard(text));
+                }
+            }
+            NoteKeyAction::Cut => {
+                if !self.state.scratchpad_text.is_empty() {
+                    let text = std::mem::take(&mut self.state.scratchpad_text);
+                    self.sensors
+                        .handle_command(&UserCommand::CopyToClipboard(text));
+                    self.state.revision = self.state.revision.wrapping_add(1);
+                    self.flush_notes_save();
+                    self.render_now();
+                }
+            }
+        }
+    }
+
+    fn on_note_keydown(&mut self, vk: u32) {
+        if !self.notes_editing || self.state.mode != IslandMode::Notes {
+            return;
+        }
+        if vk == VK_ESCAPE.0 as u32 {
+            self.exit_notes_edit(true);
+        }
+    }
+
+    fn advance_pomodoro_phase(&mut self, notify: bool) {
+        let next_phase = match self.state.pomodoro.phase {
+            PomodoroPhase::Work => {
+                self.state.pomodoro.completed_sessions =
+                    self.state.pomodoro.completed_sessions.saturating_add(1);
+                if self.state.pomodoro.completed_sessions.is_multiple_of(4) {
+                    PomodoroPhase::LongBreak
+                } else {
+                    PomodoroPhase::ShortBreak
+                }
+            }
+            PomodoroPhase::ShortBreak | PomodoroPhase::LongBreak => PomodoroPhase::Work,
+        };
+        let mins = match next_phase {
+            PomodoroPhase::Work => self.state.pomodoro.work_mins,
+            PomodoroPhase::ShortBreak => self.state.pomodoro.short_break_mins,
+            PomodoroPhase::LongBreak => self.state.pomodoro.long_break_mins,
+        };
+        let secs = (mins.max(1) * 60) as f64;
+        self.state.pomodoro.enabled = true;
+        self.state.pomodoro.phase = next_phase;
+        self.state.timer.running = false;
+        self.state.timer.is_stopwatch = false;
+        self.state.timer.duration_secs = secs;
+        self.state.timer.remaining_secs = secs;
+        self.state.timer.label = next_phase.label().to_string();
+        self.state.timer.last_tick_ms = monotonic_ms();
+        self.sync_countdown_timer();
+        self.physics.pulse(0.65);
+        if notify {
+            let id = self.next_notif_id();
+            self.push_notification(NotificationItem {
+                id,
+                kind: NotificationKind::TimerDone,
+                title: format!("{} Ready", next_phase.label()),
+                body: format!("{mins} min session queued"),
+                progress: Some(1.0),
+                ttl_ms: 4000,
+                created_ms: monotonic_ms(),
+                accent: None,
+            });
+        } else {
+            self.render_now();
+            self.sync_anim_timer();
+        }
+    }
+
+    fn on_drop_files(&mut self, hdrop: HDROP) {
+        if !self.cfg.modules.file_shelf {
+            unsafe {
+                DragFinish(hdrop);
+            }
+            return;
+        }
+        let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
+        let mut added = false;
+        for i in 0..count {
+            let len = unsafe { DragQueryFileW(hdrop, i, None) };
+            if len == 0 {
+                continue;
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let copied = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) };
+            if copied == 0 {
+                continue;
+            }
+            let full = String::from_utf16_lossy(&buf[..copied as usize]);
+            if self.state.shelf_items.iter().any(|e| e.path.eq_ignore_ascii_case(&full)) {
+                continue;
+            }
+            let p = std::path::Path::new(&full);
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| full.clone());
+            let is_dir = p.is_dir();
+            self.state.shelf_items.insert(
+                0,
+                ShelfItem {
+                    path: full,
+                    name,
+                    is_dir,
+                },
+            );
+            added = true;
+        }
+        unsafe {
+            DragFinish(hdrop);
+        }
+        if added {
+            self.state.shelf_items.truncate(16);
+            save_shelf_items(&self.state.shelf_items);
+            self.state.revision = self.state.revision.wrapping_add(1);
+            self.physics.pulse(0.45);
+            if self.state.mode == IslandMode::Compact {
+                self.set_mode(IslandMode::Shelf, true);
+            } else {
+                self.render_now();
+                self.sync_anim_timer();
+            }
         }
     }
 
@@ -1166,6 +1872,10 @@ impl AppRuntime {
                 let dt = (now.saturating_sub(self.last_anim_ms) as f32 / 1000.0).clamp(0.001, 0.05);
                 self.last_anim_ms = now;
                 self.state.now_ms = now;
+                if self.state.media.is_playing() && !self.state.lyrics.lines.is_empty() {
+                    let pos_ms = (self.state.media.interpolated_position_secs(now) * 1000.0) as u64;
+                    self.state.lyrics.active_index = self.state.lyrics.active_line_at(pos_ms);
+                }
                 let _still = self.physics.tick(dt, &self.state);
                 self.render_now();
                 self.sync_anim_timer();
@@ -1199,11 +1909,15 @@ impl AppRuntime {
                 }
                 if !self.state.hovering
                     && !self.state.expanded_pinned
+                    && !self.notes_editing
                     && self.state.mode.is_expanded()
                     && self.state.mode != IslandMode::Notification
                 {
                     self.set_mode(IslandMode::Compact, false);
                 }
+            }
+            TIMER_NOTES_SAVE => {
+                self.flush_notes_save();
             }
             TIMER_AUDIO_HUD => {
                 unsafe {
@@ -1216,7 +1930,8 @@ impl AppRuntime {
                 self.dismiss_notification();
             }
             TIMER_CLOCK => {
-                let (txt, _) = format_local_clock(self.cfg.behavior.clock_24h);
+                let (txt, _) =
+                    format_local_clock(self.cfg.behavior.clock_24h, self.cfg.behavior.show_seconds);
                 self.state.compact_clock = txt;
                 self.sync_clock_timer();
                 if self.state.mode == IslandMode::Compact {
@@ -1229,19 +1944,23 @@ impl AppRuntime {
                 }
                 self.state.timer.running = false;
                 self.state.timer.remaining_secs = 0.0;
-                self.physics.pulse(0.9);
-                let id = self.next_notif_id();
-                let label = self.state.timer.label.clone();
-                self.push_notification(NotificationItem {
-                    id,
-                    kind: NotificationKind::TimerDone,
-                    title: "Timer Complete".to_string(),
-                    body: label,
-                    progress: Some(1.0),
-                    ttl_ms: 4500,
-                    created_ms: monotonic_ms(),
-                    accent: None,
-                });
+                if self.state.pomodoro.enabled {
+                    self.advance_pomodoro_phase(true);
+                } else {
+                    self.physics.pulse(0.9);
+                    let id = self.next_notif_id();
+                    let label = self.state.timer.label.clone();
+                    self.push_notification(NotificationItem {
+                        id,
+                        kind: NotificationKind::TimerDone,
+                        title: "Timer Complete".to_string(),
+                        body: label,
+                        progress: Some(1.0),
+                        ttl_ms: 4500,
+                        created_ms: monotonic_ms(),
+                        accent: None,
+                    });
+                }
             }
             _ => {}
         }
@@ -1288,6 +2007,17 @@ impl AppRuntime {
                             self.state.media.position_secs = secs;
                             self.state.media.timeline_updated_ms = monotonic_ms();
                             self.sensors.handle_command(&UserCommand::MediaSeek(secs));
+                            self.request_pointer_render();
+                        }
+                    }
+                    ControlId::AppVolumeSlider(idx) => {
+                        if let Some(sess) = self.state.app_sessions.get_mut(idx)
+                            && (norm - sess.volume).abs() >= 0.005
+                        {
+                            sess.volume = norm;
+                            let sid = sess.id.clone();
+                            self.sensors
+                                .handle_command(&UserCommand::SetAppVolume { id: sid, volume: norm });
                             self.request_pointer_render();
                         }
                     }
@@ -1396,6 +2126,7 @@ impl AppRuntime {
             let _ = KillTimer(Some(self.hwnd), TIMER_HOVER_EXPAND);
         }
         if !self.state.expanded_pinned
+            && !self.notes_editing
             && self.state.mode.is_expanded()
             && self.state.mode != IslandMode::Notification
         {
@@ -1418,6 +2149,16 @@ impl AppRuntime {
     fn on_lbutton_down(&mut self, x: i32, y: i32) {
         let pt = PointF::new(x as f32, y as f32);
         let hit = layout::hit_test(&self.frame, pt);
+        if self.notes_editing
+            && !matches!(
+                hit,
+                Some(ControlId::ScratchpadInput)
+                    | Some(ControlId::ScratchpadCopy)
+                    | Some(ControlId::ScratchpadClear)
+            )
+        {
+            self.exit_notes_edit(true);
+        }
         self.pressed_control = hit;
         self.state.pressed_control = hit;
         if let Some(id) = hit {
@@ -1426,7 +2167,7 @@ impl AppRuntime {
             }
             self.physics.set_pressed(true);
             match id {
-                ControlId::VolumeSlider | ControlId::MediaSeekBar => {
+                ControlId::VolumeSlider | ControlId::MediaSeekBar | ControlId::AppVolumeSlider(_) => {
                     self.dragging_slider = Some(id);
                     self.dispatch_control(id, pt);
                 }
@@ -1476,7 +2217,10 @@ impl AppRuntime {
         let released = layout::hit_test(&self.frame, pt);
         if let Some(id) = released
             && Some(id) == pressed
-            && !matches!(id, ControlId::VolumeSlider | ControlId::MediaSeekBar)
+            && !matches!(
+                id,
+                ControlId::VolumeSlider | ControlId::MediaSeekBar | ControlId::AppVolumeSlider(_)
+            )
         {
             self.dispatch_control(id, pt);
         }
@@ -1506,6 +2250,9 @@ impl AppRuntime {
             return;
         }
         self.shut_down = true;
+        if self.notes_dirty_save {
+            self.flush_notes_save();
+        }
         unsafe {
             let _ = RemoveClipboardFormatListener(self.hwnd);
             for id in [
@@ -1517,6 +2264,7 @@ impl AppRuntime {
                 TIMER_CLOCK,
                 TIMER_COUNTDOWN_DONE,
                 TIMER_POINTER_FRAME,
+                TIMER_NOTES_SAVE,
             ] {
                 let _ = KillTimer(Some(self.hwnd), id);
             }
@@ -1609,6 +2357,10 @@ unsafe extern "system" fn pill_wnd_proc(
             | WM_POWERBROADCAST
             | WM_DISPLAYCHANGE
             | WM_DPICHANGED
+            | WM_DROPFILES
+            | WM_CHAR
+            | WM_KEYDOWN
+            | WM_KILLFOCUS
     ) {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
@@ -1701,6 +2453,24 @@ unsafe extern "system" fn pill_wnd_proc(
                     rt.state.active_monitor.dpi = new_dpi;
                     rt.renderer.clear_caches();
                     rt.render_now();
+                }
+                true
+            }
+            WM_DROPFILES => {
+                rt.on_drop_files(HDROP(wparam.0 as *mut c_void));
+                true
+            }
+            WM_CHAR => {
+                rt.on_note_char(wparam.0 as u32);
+                true
+            }
+            WM_KEYDOWN => {
+                rt.on_note_keydown(wparam.0 as u32);
+                true
+            }
+            WM_KILLFOCUS => {
+                if rt.notes_editing {
+                    rt.exit_notes_edit(true);
                 }
                 true
             }
@@ -1857,6 +2627,9 @@ pub fn run() -> Result<(), String> {
     if let Err(e) = unsafe { AddClipboardFormatListener(hwnd) } {
         eprintln!("[rust-island] AddClipboardFormatListener failed: {e}");
     }
+    unsafe {
+        DragAcceptFiles(hwnd, true);
+    }
 
     // Thread-safe wake bridge: push to `mpsc` and wake the UI thread with `PostMessageW`.
     let (tx, rx) = mpsc::channel::<AppEvent>();
@@ -1879,12 +2652,14 @@ pub fn run() -> Result<(), String> {
     } else {
         IslandMode::Compact
     };
-    let (clock_txt, _) = format_local_clock(cfg.behavior.clock_24h);
+    let (clock_txt, _) = format_local_clock(cfg.behavior.clock_24h, cfg.behavior.show_seconds);
     let mut state = IslandState {
         mode: start_mode,
         prev_mode: start_mode,
         active_monitor,
         launcher: cfg.runtime_launcher_items(),
+        shelf_items: load_shelf_items(),
+        scratchpad_text: load_scratchpad_text(),
         now_ms: monotonic_ms(),
         compact_clock: clock_txt,
         ..IslandState::default()
@@ -1961,6 +2736,11 @@ pub fn run() -> Result<(), String> {
         dragging_slider: None,
         next_notif_id: 1,
         next_clip_id: 1,
+        last_expanded_mode: IslandMode::ExpandedMedia,
+        lyrics_enabled: true,
+        last_bt_connected: Vec::new(),
+        notes_editing: false,
+        notes_dirty_save: false,
         shut_down: false,
     });
 
@@ -2010,4 +2790,64 @@ pub fn run() -> Result<(), String> {
         }
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferred_expand_mode_remembers_last_enabled_tab() {
+        let cfg = Config::default();
+        for mode in [
+            IslandMode::ExpandedMedia,
+            IslandMode::QuickControls,
+            IslandMode::Telemetry,
+            IslandMode::Timer,
+            IslandMode::Clipboard,
+            IslandMode::Launcher,
+        ] {
+            assert_eq!(resolve_preferred_expand_mode(mode, &cfg), mode);
+        }
+        // Non-tab modes fall back to first enabled tab.
+        assert_eq!(
+            resolve_preferred_expand_mode(IslandMode::Compact, &cfg),
+            IslandMode::ExpandedMedia
+        );
+        assert_eq!(
+            resolve_preferred_expand_mode(IslandMode::Notification, &cfg),
+            IslandMode::ExpandedMedia
+        );
+    }
+
+    #[test]
+    fn preferred_expand_mode_falls_back_when_tab_disabled() {
+        let mut cfg = Config::default();
+        cfg.modules.media = false;
+        cfg.modules.telemetry = false;
+        assert_eq!(
+            resolve_preferred_expand_mode(IslandMode::Telemetry, &cfg),
+            IslandMode::QuickControls
+        );
+        assert_eq!(
+            resolve_preferred_expand_mode(IslandMode::Timer, &cfg),
+            IslandMode::Timer
+        );
+    }
+
+    #[test]
+    fn note_char_editing_handles_typing_backspace_enter_and_shortcuts() {
+        let mut text = String::new();
+        assert_eq!(apply_note_char(&mut text, 'H' as u32), NoteKeyAction::Changed);
+        assert_eq!(apply_note_char(&mut text, 'i' as u32), NoteKeyAction::Changed);
+        assert_eq!(apply_note_char(&mut text, 0x0D), NoteKeyAction::Changed);
+        assert_eq!(apply_note_char(&mut text, '!' as u32), NoteKeyAction::Changed);
+        assert_eq!(text, "Hi\n!");
+        assert_eq!(apply_note_char(&mut text, 0x08), NoteKeyAction::Changed);
+        assert_eq!(text, "Hi\n");
+        assert_eq!(apply_note_char(&mut text, 0x16), NoteKeyAction::Paste);
+        assert_eq!(apply_note_char(&mut text, 0x03), NoteKeyAction::Copy);
+        assert_eq!(apply_note_char(&mut text, 0x18), NoteKeyAction::Cut);
+        assert_eq!(apply_note_char(&mut text, 0x1B), NoteKeyAction::ExitEdit);
+    }
 }

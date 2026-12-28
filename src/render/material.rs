@@ -1,7 +1,7 @@
 //! Optical liquid & rust-glass material engine, cached grain/patina LUTs,
 //! and strict premultiplied BGRA compositing primitives.
 
-use crate::config::{GlassPreset, MaterialParams};
+use crate::config::{BorderStyle, CornerStyle, GlassPreset, MaterialParams};
 use crate::model::{ColorRgba, RectF};
 use crate::physics::MorphSnapshot;
 use crate::render::PixelBuffer;
@@ -357,6 +357,33 @@ pub fn is_light_material(mat: &MaterialParams) -> bool {
     lum > 0.55
 }
 
+/// Curated deep patina & warm highlight color pair for all 20 skins.
+#[inline]
+fn preset_surface_hues(preset: GlassPreset, mat: &MaterialParams) -> (ColorRgba, ColorRgba) {
+    match preset {
+        GlassPreset::RustGlass => (ColorRgba::from_rgb_u8(116, 46, 26), ColorRgba::from_rgb_u8(206, 98, 52)),
+        GlassPreset::CopperFrost => (ColorRgba::from_rgb_u8(152, 82, 46), ColorRgba::from_rgb_u8(232, 152, 92)),
+        GlassPreset::LiquidObsidian => (ColorRgba::from_rgb_u8(54, 72, 108), ColorRgba::from_rgb_u8(146, 182, 238)),
+        GlassPreset::FrostedClear => (ColorRgba::from_rgb_u8(208, 134, 96), ColorRgba::from_rgb_u8(255, 255, 255)),
+        GlassPreset::MinimalDark => (mat.accent, mat.rim),
+        GlassPreset::CatppuccinMocha => (ColorRgba::from_rgb_u8(88, 72, 118), ColorRgba::from_rgb_u8(203, 166, 247)),
+        GlassPreset::NordFrost => (ColorRgba::from_rgb_u8(64, 88, 118), ColorRgba::from_rgb_u8(136, 192, 208)),
+        GlassPreset::TokyoNight => (ColorRgba::from_rgb_u8(56, 62, 110), ColorRgba::from_rgb_u8(122, 162, 247)),
+        GlassPreset::GruvboxWarm => (ColorRgba::from_rgb_u8(132, 74, 40), ColorRgba::from_rgb_u8(215, 153, 33)),
+        GlassPreset::RosePine => (ColorRgba::from_rgb_u8(110, 68, 92), ColorRgba::from_rgb_u8(235, 188, 186)),
+        GlassPreset::TitaniumBrushed => (ColorRgba::from_rgb_u8(96, 102, 110), ColorRgba::from_rgb_u8(212, 218, 224)),
+        GlassPreset::AmberCrt => (ColorRgba::from_rgb_u8(118, 66, 18), ColorRgba::from_rgb_u8(255, 176, 56)),
+        GlassPreset::InkPaper => (ColorRgba::from_rgb_u8(210, 202, 188), ColorRgba::from_rgb_u8(255, 252, 246)),
+        GlassPreset::EmeraldForest => (ColorRgba::from_rgb_u8(28, 78, 58), ColorRgba::from_rgb_u8(98, 188, 146)),
+        GlassPreset::MidnightOled => (ColorRgba::from_rgb_u8(6, 6, 8), ColorRgba::from_rgb_u8(48, 48, 54)),
+        GlassPreset::DraculaGlass => (ColorRgba::from_rgb_u8(64, 48, 92), ColorRgba::from_rgb_u8(189, 147, 249)),
+        GlassPreset::SolarizedDark => (ColorRgba::from_rgb_u8(14, 58, 72), ColorRgba::from_rgb_u8(147, 161, 161)),
+        GlassPreset::MonokaiPro => (ColorRgba::from_rgb_u8(74, 58, 60), ColorRgba::from_rgb_u8(255, 216, 102)),
+        GlassPreset::SakuraFrost => (ColorRgba::from_rgb_u8(236, 204, 216), ColorRgba::from_rgb_u8(255, 248, 251)),
+        GlassPreset::SapphireDepth => (ColorRgba::from_rgb_u8(22, 48, 96), ColorRgba::from_rgb_u8(120, 178, 250)),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ShellKey {
     buf_w: u32,
@@ -369,6 +396,8 @@ struct ShellKey {
     dpi_q: u32,
     notch: bool,
     preset: GlassPreset,
+    corner_style: CornerStyle,
+    border_style: BorderStyle,
     tint: u32,
     tint_secondary: u32,
     accent: u32,
@@ -376,6 +405,7 @@ struct ShellKey {
     opacity_q: u16,
     patina_q: u16,
     grain_q: u16,
+    texture_grain_q: u16,
     fresnel_q: u16,
     bleed_q: u16,
     shadow_q: u16,
@@ -416,6 +446,8 @@ impl ShellKey {
             dpi_q: (dpi_scale * 100.0).round() as u32,
             notch: sdf.notch,
             preset,
+            corner_style: mat.corner_style,
+            border_style: mat.border_style,
             tint: pack_rgb_key(mat.tint),
             tint_secondary: pack_rgb_key(mat.tint_secondary),
             accent: pack_rgb_key(mat.accent),
@@ -423,6 +455,7 @@ impl ShellKey {
             opacity_q: (mat.opacity.clamp(0.0, 1.0) * 256.0).round() as u16,
             patina_q: (mat.rust_patina.clamp(0.0, 1.0) * 256.0).round() as u16,
             grain_q: (mat.noise_grain.clamp(0.0, 0.25) * 1024.0).round() as u16,
+            texture_grain_q: (mat.texture_grain.clamp(0.0, 1.0) * 256.0).round() as u16,
             fresnel_q: (mat.fresnel_strength.clamp(0.0, 1.0) * 256.0).round() as u16,
             bleed_q: (mat.album_art_bleed.clamp(0.0, 1.0) * 256.0).round() as u16,
             shadow_q: (mat.shadow_strength.clamp(0.0, 1.0) * 256.0).round() as u16,
@@ -542,9 +575,9 @@ pub fn render_glass_shell_cached(
         buf.pixels[dst_off..dst_off + cw].copy_from_slice(&cache.pixels[src_off..src_off + cw]);
     }
 
-    // 2. Apply lightweight dynamic caustic / shimmer overlay ONLY inside its tight bbox.
+    // 2. Apply lightweight dynamic caustic / shimmer / ambient breathing overlay inside its tight bbox.
     let caustic_amt = mat.caustic_intensity.clamp(0.0, 1.0);
-    if caustic_amt > 0.005 {
+    if caustic_amt > 0.005 || mat.ambient_breathing {
         apply_caustic_overlay(buf, cache, sdf, mat, preset, morph, hover, glow, caustic_amt);
     }
 }
@@ -568,37 +601,28 @@ fn rebuild_shell_cache(
     let light_glass = is_light_material(mat);
 
     // Shadow geometry scales subtly with expansion & hover lift (grounded, never muddy).
+    // `MidnightOled` keeps stealth shadow crisp/minimal.
     let expand_factor = ((rect.height / dpi_scale - 36.0) / 110.0).clamp(0.0, 1.0);
     let shadow_blur = (7.5 + expand_factor * 9.0 + hover * 2.5 - press * 1.5) * dpi_scale;
     let shadow_off_y = (2.8 + expand_factor * 4.5 + hover * 1.2 - press * 1.0) * dpi_scale;
-    let shadow_strength = mat.shadow_strength * (if light_glass { 0.48 } else { 0.85 });
+    let oled_scale = if preset == GlassPreset::MidnightOled { 0.35 } else { 1.0 };
+    let shadow_strength = mat.shadow_strength * (if light_glass { 0.48 } else { 0.85 }) * oled_scale;
     let shadow_max_d = shadow_blur * 1.65;
     let inv_shadow_blur = 1.0 / shadow_blur.max(1e-4);
 
-    // Oxidized rust / copper accent hues derived harmoniously from preset + material config.
-    let rust_deep = match preset {
-        GlassPreset::RustGlass => ColorRgba::from_rgb_u8(116, 46, 26),
-        GlassPreset::CopperFrost => ColorRgba::from_rgb_u8(152, 82, 46),
-        GlassPreset::LiquidObsidian => ColorRgba::from_rgb_u8(54, 72, 108),
-        GlassPreset::FrostedClear => ColorRgba::from_rgb_u8(208, 134, 96),
-        GlassPreset::MinimalDark => mat.accent,
-    };
-    let rust_warm = match preset {
-        GlassPreset::RustGlass => ColorRgba::from_rgb_u8(206, 98, 52),
-        GlassPreset::CopperFrost => ColorRgba::from_rgb_u8(232, 152, 92),
-        GlassPreset::LiquidObsidian => ColorRgba::from_rgb_u8(146, 182, 238),
-        GlassPreset::FrostedClear => ColorRgba::from_rgb_u8(255, 255, 255),
-        GlassPreset::MinimalDark => mat.rim,
-    };
+    // Curated patina & warm highlight color pair across all 15 skins.
+    let (rust_deep, rust_warm) = preset_surface_hues(preset, mat);
     let cool_bounce = if light_glass {
         ColorRgba::from_rgb_u8(142, 166, 198)
     } else {
         ColorRgba::from_rgb_u8(126, 152, 178)
     };
-    let (sh_r, sh_g, sh_b) = if preset == GlassPreset::RustGlass {
-        (0.055, 0.032, 0.024)
-    } else {
-        (0.025, 0.028, 0.036)
+    let (sh_r, sh_g, sh_b) = match preset {
+        GlassPreset::RustGlass | GlassPreset::GruvboxWarm => (0.055, 0.032, 0.024),
+        GlassPreset::InkPaper => (0.090, 0.082, 0.070),
+        GlassPreset::SakuraFrost => (0.105, 0.068, 0.086),
+        GlassPreset::MidnightOled => (0.0, 0.0, 0.0),
+        _ => (0.025, 0.028, 0.036),
     };
 
     let pad = (shadow_max_d + shadow_off_y.abs() + 3.0).ceil();
@@ -632,11 +656,13 @@ fn rebuild_shell_cache(
     let inv_bevel_w = 1.0 / (0.95 * dpi_scale).max(1e-4);
     let inv_rim_outer = 1.0 / rim_width_outer.max(1e-4);
 
-    let grain_amp = mat.noise_grain.clamp(0.0, 0.25);
+    let grain_factor = (mat.texture_grain.clamp(0.0, 1.0) / 0.35).clamp(0.0, 2.5);
+    let grain_amp = (mat.noise_grain.clamp(0.0, 0.25) * grain_factor).clamp(0.0, 0.25);
     let patina_amt = mat.rust_patina.clamp(0.0, 1.0);
     let patina_scale = patina_amt * (if light_glass { 0.14 } else { 0.28 });
-    let brush_scale = patina_amt * (if light_glass { 0.014 } else { 0.022 });
+    let brush_scale = patina_amt * grain_factor * (if light_glass { 0.014 } else { 0.022 });
     let fresnel_amt = mat.fresnel_strength.clamp(0.0, 1.0);
+    let border_style = mat.border_style;
     let fresnel_tint_scale = fresnel_amt * (if light_glass { 0.14 } else { 0.18 });
     let hair_scale = (if light_glass { 0.34 } else { 0.26 }) * fresnel_amt.max(0.35);
     let bleed_amt = if ambient_tint.is_some() {
@@ -733,6 +759,14 @@ fn rebuild_shell_cache(
                 if sh_a > 0.002 {
                     cache.pixels[idx] = pack_premul(sh_r, sh_g, sh_b, sh_a);
                 }
+                if border_style == BorderStyle::Glow && d < (8.0 * dpi_scale) {
+                    let t = (1.0 - (d / (8.0 * dpi_scale))).clamp(0.0, 1.0);
+                    let ga = (t * t * t * 0.26 * (0.5 + 0.5 * hover)).clamp(0.0, 0.35);
+                    if ga > 0.004 {
+                        let base_px = cache.pixels[idx];
+                        cache.pixels[idx] = blend_over_straight(base_px, mat.accent.with_alpha(ga), 1.0);
+                    }
+                }
                 continue;
             }
 
@@ -776,50 +810,85 @@ fn rebuild_shell_cache(
 
             let mut body_a = mat.opacity;
             let mut atten = 1.0f32;
-            if inner_d < fresnel_band {
-                let f = 1.0 - inner_d * inv_fresnel_band;
-                let f3 = f * f * f;
-                body_a = (body_a + f3 * (1.0 - body_a) * 0.42 * fresnel_amt).clamp(0.0, 1.0);
-                let tint_glow = f3 * fresnel_tint_scale;
-                r += (edge_r - r) * tint_glow;
-                g += (edge_g - g) * tint_glow;
-                b += (edge_b - b) * tint_glow;
-                atten *= 1.0 - tint_glow;
-            }
+            match border_style {
+                BorderStyle::Fresnel => {
+                    if inner_d < fresnel_band {
+                        let f = 1.0 - inner_d * inv_fresnel_band;
+                        let f3 = f * f * f;
+                        body_a = (body_a + f3 * (1.0 - body_a) * 0.42 * fresnel_amt).clamp(0.0, 1.0);
+                        let tint_glow = f3 * fresnel_tint_scale;
+                        r += (edge_r - r) * tint_glow;
+                        g += (edge_g - g) * tint_glow;
+                        b += (edge_b - b) * tint_glow;
+                        atten *= 1.0 - tint_glow;
+                    }
+                    if inner_d < bevel_limit && do_bevel_y {
+                        let (nx, ny) = sdf.normal(px, py);
+                        let top_light = (-ny * 0.82 - nx * 0.24).clamp(0.0, 1.0);
+                        let bot_bounce = (ny * 0.85 + nx * 0.12).clamp(0.0, 1.0);
+                        let side_def = (nx.abs() * 0.45).clamp(0.0, 1.0);
 
-            if inner_d < bevel_limit && do_bevel_y {
-                let (nx, ny) = sdf.normal(px, py);
-                let top_light = (-ny * 0.82 - nx * 0.24).clamp(0.0, 1.0);
-                let bot_bounce = (ny * 0.85 + nx * 0.12).clamp(0.0, 1.0);
-                let side_def = (nx.abs() * 0.45).clamp(0.0, 1.0);
+                        let bevel_pos = (inner_d - rim_width_outer * 0.55).abs();
+                        let bevel_line = (1.0 - bevel_pos * inv_bevel_w).clamp(0.0, 1.0);
+                        let bevel_amt = bevel_line * bevel_line * fresnel_amt;
 
-                let bevel_pos = (inner_d - rim_width_outer * 0.55).abs();
-                let bevel_line = (1.0 - bevel_pos * inv_bevel_w).clamp(0.0, 1.0);
-                let bevel_amt = bevel_line * bevel_line * fresnel_amt;
+                        let top_spec = bevel_amt * (top_light * 0.44 + side_def * 0.18 + hover * 0.08);
+                        r += (mat.rim.r - r) * top_spec;
+                        g += (mat.rim.g - g) * top_spec;
+                        b += (mat.rim.b - b) * top_spec;
 
-                let top_spec = bevel_amt * (top_light * 0.44 + side_def * 0.18 + hover * 0.08);
-                r += (mat.rim.r - r) * top_spec;
-                g += (mat.rim.g - g) * top_spec;
-                b += (mat.rim.b - b) * top_spec;
+                        let bot_spec = bevel_amt * bot_bounce * (if light_glass { 0.20 } else { 0.15 });
+                        r += (cool_bounce.r - r) * bot_spec;
+                        g += (cool_bounce.g - g) * bot_spec;
+                        b += (cool_bounce.b - b) * bot_spec;
 
-                let bot_spec = bevel_amt * bot_bounce * (if light_glass { 0.20 } else { 0.15 });
-                r += (cool_bounce.r - r) * bot_spec;
-                g += (cool_bounce.g - g) * bot_spec;
-                b += (cool_bounce.b - b) * bot_spec;
+                        let outer_hair = (1.0 - inner_d * inv_rim_outer).clamp(0.0, 1.0);
+                        let hair_mix = outer_hair * hair_scale;
+                        let hr = mat.rim.r * (0.5 + 0.5 * top_light);
+                        let hg = mat.rim.g * (0.5 + 0.5 * top_light);
+                        let hb = mat.rim.b * (0.5 + 0.5 * top_light);
+                        r += (hr - r) * hair_mix;
+                        g += (hg - g) * hair_mix;
+                        b += (hb - b) * hair_mix;
 
-                let outer_hair = (1.0 - inner_d * inv_rim_outer).clamp(0.0, 1.0);
-                let hair_mix = outer_hair * hair_scale;
-                let hr = mat.rim.r * (0.5 + 0.5 * top_light);
-                let hg = mat.rim.g * (0.5 + 0.5 * top_light);
-                let hb = mat.rim.b * (0.5 + 0.5 * top_light);
-                r += (hr - r) * hair_mix;
-                g += (hg - g) * hair_mix;
-                b += (hb - b) * hair_mix;
-
-                r *= dim_press;
-                g *= dim_press;
-                b *= dim_press;
-                atten *= (1.0 - top_spec) * (1.0 - bot_spec) * (1.0 - hair_mix) * dim_press;
+                        r *= dim_press;
+                        g *= dim_press;
+                        b *= dim_press;
+                        atten *= (1.0 - top_spec) * (1.0 - bot_spec) * (1.0 - hair_mix) * dim_press;
+                    }
+                }
+                BorderStyle::Hairline => {
+                    if inner_d < rim_width_outer * 1.1 && do_bevel_y {
+                        let outer_hair = (1.0 - inner_d * inv_rim_outer).clamp(0.0, 1.0);
+                        let hair_mix = outer_hair * (if light_glass { 0.42 } else { 0.36 });
+                        r += (mat.rim.r - r) * hair_mix;
+                        g += (mat.rim.g - g) * hair_mix;
+                        b += (mat.rim.b - b) * hair_mix;
+                        atten *= 1.0 - hair_mix;
+                    }
+                }
+                BorderStyle::Glow => {
+                    if inner_d < fresnel_band {
+                        let f = 1.0 - inner_d * inv_fresnel_band;
+                        let f2 = f * f;
+                        let glow_mix = f2 * (0.28 + hover * 0.14);
+                        r += (mat.accent.r - r) * glow_mix;
+                        g += (mat.accent.g - g) * glow_mix;
+                        b += (mat.accent.b - b) * glow_mix;
+                        atten *= 1.0 - glow_mix * 0.6;
+                    }
+                    if inner_d < rim_width_outer * 1.2 && do_bevel_y {
+                        let outer_hair = (1.0 - inner_d * inv_rim_outer).clamp(0.0, 1.0);
+                        let hm = outer_hair * 0.52;
+                        r += (mat.accent.r - r) * hm;
+                        g += (mat.accent.g - g) * hm;
+                        b += (mat.accent.b - b) * hm;
+                        atten *= 1.0 - hm;
+                    }
+                }
+                BorderStyle::None => {
+                    // Stealth bezel-less pure surface.
+                }
             }
 
             if do_grain {
@@ -863,20 +932,19 @@ fn apply_caustic_overlay(
     caustic_amt: f32,
 ) {
     let rect = sdf.rect;
-    let rust_warm = match preset {
-        GlassPreset::RustGlass => ColorRgba::from_rgb_u8(206, 98, 52),
-        GlassPreset::CopperFrost => ColorRgba::from_rgb_u8(232, 152, 92),
-        GlassPreset::LiquidObsidian => ColorRgba::from_rgb_u8(146, 182, 238),
-        GlassPreset::FrostedClear => ColorRgba::from_rgb_u8(255, 255, 255),
-        GlassPreset::MinimalDark => mat.rim,
-    };
+    let (_, rust_warm) = preset_surface_hues(preset, mat);
     let cr = rust_warm.r * 0.6 + mat.rim.r * 0.4;
     let cg = rust_warm.g * 0.6 + mat.rim.g * 0.4;
     let cb = rust_warm.b * 0.6 + mat.rim.b * 0.4;
 
-    let hover_boost = 0.26 + hover * 0.68 + glow * 0.25;
-    let caustic_gain = hover_boost * caustic_amt * 0.16;
-    let sheen_gain = hover * caustic_amt * 0.075;
+    let breath = if mat.ambient_breathing {
+        0.5 + 0.5 * (morph.orb_phase * std::f32::consts::TAU).sin()
+    } else {
+        0.0
+    };
+    let hover_boost = 0.26 + hover * 0.68 + glow * 0.25 + breath * 0.42;
+    let caustic_gain = hover_boost * caustic_amt.max(if mat.ambient_breathing { 0.22 } else { 0.0 }) * 0.16;
+    let sheen_gain = (hover * caustic_amt + breath * 0.35) * 0.075;
     let do_sheen = sheen_gain > 0.0008;
 
     let cursor_x = sdf.cx + morph.cursor_glow_x.clamp(-1.0, 1.0) * sdf.hx * 0.85;

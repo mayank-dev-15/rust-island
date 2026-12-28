@@ -39,6 +39,14 @@ pub enum Icon {
     Terminal,
     Folder,
     Activity,
+    Lock,
+    Moon,
+    Dropper,
+    ScanText,
+    FileDoc,
+    Note,
+    Lyrics,
+    SkipForward,
 }
 
 impl Icon {
@@ -266,6 +274,65 @@ fn eval_icon_sdf(icon: Icon, x: f32, y: f32) -> f32 {
             let p4 = sd_capsule(x, y, 0.18, 0.54, 0.42, 0.08, 0.09);
             let p5 = sd_capsule(x, y, 0.42, 0.08, 0.74, 0.08, 0.09);
             p1.min(p2).min(p3).min(p4).min(p5)
+        }
+        Icon::Lock => {
+            let body = sd_round_rect(x, y - 0.18, 0.54, 0.42, 0.12);
+            let shackle = sd_arc(x, y + 0.18, 0.0, -0.22, 0.34, 0.095, -std::f32::consts::PI, std::f32::consts::PI);
+            let l = sd_capsule(x, y, -0.34, -0.22, -0.34, -0.02, 0.095);
+            let r = sd_capsule(x, y, 0.34, -0.22, 0.34, -0.02, 0.095);
+            body.min(shackle).min(l).min(r)
+        }
+        Icon::Moon => {
+            let outer = sd_circle(x, y, -0.04, 0.0, 0.62);
+            let inner = sd_circle(x, y, 0.28, -0.22, 0.54);
+            outer.max(-inner)
+        }
+        Icon::Dropper => {
+            let shaft = sd_capsule(x, y, -0.44, 0.44, 0.32, -0.32, 0.14);
+            let tip = sd_capsule(x, y, -0.62, 0.62, -0.40, 0.40, 0.075);
+            let collar = sd_capsule(x, y, 0.04, -0.30, 0.34, 0.0, 0.10);
+            let bulb = sd_circle(x, y, 0.46, -0.46, 0.20);
+            shaft.min(tip).min(collar).min(bulb)
+        }
+        Icon::ScanText => {
+            let t = 0.085;
+            let tl = sd_capsule(x, y, -0.62, -0.62, -0.28, -0.62, t)
+                .min(sd_capsule(x, y, -0.62, -0.62, -0.62, -0.28, t));
+            let tr = sd_capsule(x, y, 0.62, -0.62, 0.28, -0.62, t)
+                .min(sd_capsule(x, y, 0.62, -0.62, 0.62, -0.28, t));
+            let bl = sd_capsule(x, y, -0.62, 0.62, -0.28, 0.62, t)
+                .min(sd_capsule(x, y, -0.62, 0.62, -0.62, 0.28, t));
+            let br = sd_capsule(x, y, 0.62, 0.62, 0.28, 0.62, t)
+                .min(sd_capsule(x, y, 0.62, 0.62, 0.62, 0.28, t));
+            let l1 = sd_capsule(x, y, -0.30, -0.14, 0.30, -0.14, 0.075);
+            let l2 = sd_capsule(x, y, -0.30, 0.16, 0.16, 0.16, 0.075);
+            tl.min(tr).min(bl).min(br).min(l1).min(l2)
+        }
+        Icon::FileDoc => {
+            let frame = sd_round_rect(x, y, 0.50, 0.64, 0.11).abs() - 0.08;
+            let l1 = sd_capsule(x, y, -0.24, -0.18, 0.24, -0.18, 0.065);
+            let l2 = sd_capsule(x, y, -0.24, 0.10, 0.24, 0.10, 0.065);
+            let l3 = sd_capsule(x, y, -0.24, 0.36, 0.08, 0.36, 0.065);
+            frame.min(l1).min(l2).min(l3)
+        }
+        Icon::Note => {
+            let frame = sd_round_rect(x, y, 0.56, 0.58, 0.12).abs() - 0.08;
+            let l1 = sd_capsule(x, y, -0.28, -0.22, 0.28, -0.22, 0.068);
+            let l2 = sd_capsule(x, y, -0.28, 0.04, 0.28, 0.04, 0.068);
+            let l3 = sd_capsule(x, y, -0.28, 0.30, 0.10, 0.30, 0.068);
+            frame.min(l1).min(l2).min(l3)
+        }
+        Icon::Lyrics => {
+            let l1 = sd_capsule(x, y, -0.58, -0.34, 0.58, -0.34, 0.09);
+            let l2 = sd_capsule(x, y, -0.58, 0.0, 0.34, 0.0, 0.09);
+            let l3 = sd_capsule(x, y, -0.58, 0.34, 0.50, 0.34, 0.09);
+            l1.min(l2).min(l3)
+        }
+        Icon::SkipForward => {
+            let t1 = sd_triangle(x + 0.26, y, -0.36, -0.44, 0.22, 0.0, -0.36, 0.44) - 0.03;
+            let t2 = sd_triangle(x - 0.18, y, -0.36, -0.44, 0.22, 0.0, -0.36, 0.44) - 0.03;
+            let bar = sd_round_rect(x - 0.52, y, 0.08, 0.44, 0.05);
+            t1.min(t2).min(bar)
         }
     }
 }
